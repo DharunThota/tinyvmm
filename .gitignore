@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Cargo.lock IS committed: NFR-5 (Reproducibility) requires pinned crate versions,
+# and tinyvmm is a binary, not a library.
+
+# Guest kernel image is pinned in-repo from M1 (SRS 2.2) and must NOT be ignored.
+
+# Editor / OS noise
+*.swp
+.DS_Store
