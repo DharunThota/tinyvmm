@@ -10,3 +10,6 @@
 # Editor / OS noise
 *.swp
 .DS_Store
+
+# Generated deck preview (rebuild with docs/presentation/preview.py)
+docs/presentation/preview.html

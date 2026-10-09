@@ -1,0 +1,41 @@
+{
+  "v": 4,
+  "createdOnFiles": { "v": 1, "at": "2026-10-08T12:00:00Z" },
+  "lists": "css",
+  "title": "Snapshot-Safe MicroVM — Proposal",
+  "cover": "cover",
+  "order": [
+    "cover",
+    "problem",
+    "prior-art",
+    "architecture",
+    "plan",
+    "evaluation",
+    "thanks"
+  ],
+  "sections": {
+    "s1": {
+      "description": "The problem: cloned VMs share memory, and that memory holds secrets.",
+      "start": "cover"
+    },
+    "s2": {
+      "description": "The proposal this builds on, and the gap I found in it.",
+      "start": "prior-art"
+    },
+    "s3": {
+      "description": "Techniques, build phases, and deliverables.",
+      "start": "architecture"
+    }
+  },
+  "faces": {
+    "ibm-plex-sans": {
+      "family": "IBM Plex Sans",
+      "href": "https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600;700&display=swap"
+    },
+    "jetbrains-mono": {
+      "family": "JetBrains Mono",
+      "href": "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap"
+    }
+  },
+  "designSystems": []
+}

@@ -1,0 +1,44 @@
+<section id="architecture" style="background:#F7F8F6;color:#16202A;font-family:'IBM Plex Sans', Verdana, sans-serif;padding:128px;display:flex;flex-direction:column;gap:32px">
+<h2 style="font-size:68px;font-weight:600;line-height:1.1">Techniques and architecture</h2>
+<p style="font-size:30px;line-height:1.4;color:#4A5568;width:1560px">Direct KVM ioctls &middot; the Linux boot protocol &middot; an MMIO device for the generation ID &middot; an I/O port for acknowledgement &middot; a barrier state machine in the VMM.</p>
+<div style="position:relative;width:1664px;height:580px">
+<div style="position:absolute;left:0px;top:150px;width:300px;height:240px;background:#FFFFFF;border:1px solid #DDE2E0;border-radius:12px;padding:28px;display:flex;flex-direction:column;gap:12px">
+<h3 style="font-size:28px;font-weight:600">Orchestrator</h3>
+<p style="font-size:24px;line-height:1.4;color:#4A5568">Sends traffic only once the clone is ready</p>
+</div>
+<div style="position:absolute;left:540px;top:0px;width:584px;height:540px;background:#16202A;border-radius:12px;padding:36px;display:flex;flex-direction:column;gap:16px">
+<p style="font-size:24px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:#5FB3A5">What will be built</p>
+<h3 style="font-size:36px;font-weight:600;color:#F7F8F6">tinyvmm</h3>
+<ul style="font-size:24px;line-height:1.5;color:#B6C2CE;padding:0 0 0 30px">
+<li>KVM setup, Linux boot, vCPU loop</li>
+<li>Snapshot, restore, clone</li>
+<li style="color:#F7F8F6">Generation-ID MMIO device</li>
+<li style="color:#F7F8F6">Watcher registry</li>
+<li style="color:#F7F8F6">Barrier: strict / timeout / off</li>
+</ul>
+</div>
+<div style="position:absolute;left:1364px;top:150px;width:300px;height:240px;background:#FFFFFF;border:1px solid #DDE2E0;border-radius:12px;padding:28px;display:flex;flex-direction:column;gap:12px">
+<h3 style="font-size:28px;font-weight:600">Guest agent</h3>
+<p style="font-size:24px;line-height:1.4;color:#4A5568">Reads the generation, reseeds, acknowledges</p>
+</div>
+<x-connector x1="1124" y1="250" x2="1364" y2="250" head="end" style="color:#1D6E63;border-width:3px"></x-connector>
+<x-connector x1="1364" y1="330" x2="1124" y2="330" head="end" style="color:#1D6E63;border-width:3px"></x-connector>
+<x-connector x1="540" y1="270" x2="300" y2="270" head="end" style="color:#C2410C;border-width:3px"></x-connector>
+<p style="position:absolute;left:1134px;top:150px;width:220px;font-size:24px;line-height:1.4;font-weight:600;color:#1D6E63">1 &middot; read generation</p>
+<p style="position:absolute;left:1134px;top:350px;width:220px;font-size:24px;line-height:1.4;font-weight:600;color:#1D6E63">2 &middot; acknowledge</p>
+<p style="position:absolute;left:310px;top:190px;width:220px;font-size:24px;line-height:1.4;font-weight:600;color:#C2410C">3 &middot; ready, gated on 2</p>
+</div>
+<aside>Walk the arrows in order, 1 then 2 then 3.
+
+1: after a clone, the VMM has incremented the generation counter and generated a fresh UUID. The guest agent reads them through a memory-mapped register, and that read leaves the guest and arrives in the VMM as an MMIO exit.
+
+2: the agent mixes the fresh value into the system's random pool and writes the generation number back as an acknowledgement. That is a port write, which also arrives in the VMM.
+
+3: only now does the VMM release the ready signal. Arrow 3 is orange because it is the one being held back. That is the whole mechanism: arrow 3 cannot happen before arrow 2.
+
+The guest agent is a small static program in the initramfs, not a kernel module, so nothing out-of-tree sits on the critical path.
+
+The generation device is a plain memory-mapped register region rather than a virtio device, so there are no virtqueues anywhere in the project. That is a deliberate simplification: the device needs to expose a counter and a UUID, and an MMIO region does that in a few lines.
+
+If asked why not QEMU or Firecracker: because the contribution is about exactly when the ready signal is released, and that is monitor-side policy. Owning the monitor is what makes it controllable.</aside>
+</section>

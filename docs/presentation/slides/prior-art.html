@@ -1,0 +1,26 @@
+<section id="prior-art" style="background:#F7F8F6;color:#16202A;font-family:'IBM Plex Sans', Verdana, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:28px">
+<h2 style="font-size:68px;font-weight:600;line-height:1.1">Literature survey</h2>
+<div style="background:#16202A;border-radius:12px;padding:32px 40px;display:flex;flex-direction:column;gap:14px">
+<p style="font-size:24px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:#5FB3A5">The paper that owns this space</p>
+<p style="font-size:34px;font-weight:600;line-height:1.25;color:#F7F8F6">Restoring Uniqueness in MicroVM Snapshots</p>
+<p style="font-size:25px;line-height:1.4;color:#B6C2CE">Brooker, Catangiu, Danilov, Graf, MacCarthaigh and Sandu &mdash; AWS, 2021</p>
+<p style="font-size:25px;line-height:1.45;color:#B6C2CE">Proposes two <b style="color:#F7F8F6">kernel</b> interfaces: <b style="color:#F7F8F6">SysGenId</b>, a userspace generation counter with acknowledgement, and <b style="color:#F7F8F6">MADV_WIPEONSUSPEND</b>, to erase marked pages before a snapshot. Reached v7 on the Linux kernel mailing list. <b style="color:#E8A08A">Never merged.</b></p>
+<p style="font-size:25px;line-height:1.45;color:#F7F8F6;font-style:italic">&sect;3.3 &mdash; &ldquo;&hellip; intended for serverless and container control planes, which want to confirm that all application code has detected and reacted to the new SysGenId before sending an invoke.&rdquo;</p>
+</div>
+<div style="background:#FFFFFF;border-left:8px solid #C2410C;border-radius:4px;padding:26px 34px;display:flex;flex-direction:column;gap:10px">
+<p style="font-size:24px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:#C2410C">The gap</p>
+<p style="font-size:27px;line-height:1.45;color:#16202A">The kernel can make one guest process wait for another. It cannot withhold the signal that tells an orchestrator to route traffic &mdash; it does not own that signal. The VMM does: it creates the clone and it answers the control plane. So the gate belongs in the VMM, and that is where this project puts it.</p>
+</div>
+<p style="position:absolute;left:128px;bottom:64px;font-size:23px;line-height:1.4;color:#6A7179;width:1664px">Also surveyed &mdash; the problem: Garfinkel &amp; Rosenblum (HotOS&rsquo;05), Ristenpart &amp; Yilek (NDSS&rsquo;10), Everspaugh et al. (S&amp;P&rsquo;14). What ships today: VM Generation ID (2012) and Linux vmgenid (5.18) reseed the kernel pool; vDSO getrandom (6.11) covers one userspace path; CRaC and Lambda SnapStart are voluntary and per-runtime.</p>
+<aside>This is the slide that decides whether the project sounds informed. The structure is deliberate: one paper, read properly, then the gap.
+
+The dark box: AWS published this in 2021. They identified exactly this problem and proposed two fixes, both as Linux kernel interfaces. SysGenId would give userspace a generation counter it must acknowledge. MADV_WIPEONSUSPEND would let an application mark secrets to be erased before the snapshot is taken. Both reached version seven on the kernel mailing list. Neither was merged — maintainers did not want to expose that interface or track acknowledgements inside the kernel.
+
+Read the quote aloud. It matters because it shows the barrier idea is credited to them, not claimed here. Volunteering that removes the strongest objection anyone can raise.
+
+The orange box is the argument, and it is structural rather than clever. Even if SysGenId had merged, its wait was inside the guest: one process waiting on other processes. The thing that actually needs holding back is the signal that makes an orchestrator send traffic to the clone, and the kernel is not party to that conversation. The VMM created the clone and the VMM answers the control plane, so it is the only place the gate can bind.
+
+The footer exists so nobody thinks only one paper was read. Mention it in a sentence: the problem has a twenty-year lineage, and three mitigations ship today, each covering part of it.
+
+If asked what is left to contribute: the kernel declined the proposal, no open VMM implements it, and nobody has measured what it costs. Building it and measuring it is the contribution.</aside>
+</section>
