@@ -40,6 +40,22 @@ is **24px** anywhere, including footers and table cells.
 Speaker notes are plain text inside one `<aside>`, which must be the **last
 child** of the `<section>`. Anyone who opens the deck can read them.
 
+## Table of content decisions
+
+A few content calls are easy to re-break by accident when editing. Noted here
+so a future edit doesn't silently undo them:
+
+- **The plan table has no ID column.** The milestones are still M0, M6L, M1,
+  M3, M6 and M7 in that exact order, and the speaker notes say so explicitly —
+  the IDs are just not printed on the slide itself. If the row order changes,
+  update the notes to match.
+- **Slides 5 (plan) and 6 (evaluation) carry no footer line.** Both used to
+  pin a sentence to the bottom of the slide; that content now lives only in
+  the speaker notes, reworded as something to say aloud rather than read off
+  the slide. Padding on both was reverted from `128px 128px 160px` (the
+  footer-band padding) to plain `128px` accordingly — don't add a footer back
+  without restoring that padding too.
+
 ## House style
 
 | Role | Value |

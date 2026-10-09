@@ -1,27 +1,26 @@
-<section id="plan" style="background:#F7F8F6;color:#16202A;font-family:'IBM Plex Sans', Verdana, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:32px">
+<section id="plan" style="background:#F7F8F6;color:#16202A;font-family:'IBM Plex Sans', Verdana, sans-serif;padding:128px;display:flex;flex-direction:column;gap:32px">
 <h2 style="font-size:68px;font-weight:600;line-height:1.1">How it will be built</h2>
 <p style="font-size:30px;line-height:1.4;color:#4A5568;width:1560px">Six milestones, each ending in something that runs. No phase leaves the tree in a state where nothing works.</p>
 <table style="font-family:'IBM Plex Sans', Verdana, sans-serif;font-size:25px;color:#16202A;padding:17px 20px">
-<tr><th style="width:33%;text-align:left;font-weight:600">Deliverable</th><th style="width:58%;text-align:left;font-weight:600">Acceptance criterion</th></tr>
+<tr><th style="width:40%;text-align:left;font-weight:600">Deliverable</th><th style="width:58%;text-align:left;font-weight:600">Acceptance criterion</th></tr>
 <tr><td>KVM skeleton</td><td>Hand-assembled guest code executes; port write observed</td></tr>
 <tr><td>Fork-safety demo, userspace only</td><td>Forked processes print identical entropy; shim makes them distinct</td></tr>
 <tr><td>Linux boot</td><td>Kernel messages on stdout via the 8250 UART</td></tr>
 <tr><td>Snapshot / restore / clone</td><td>A VM snapshotted mid-session resumes intact; N clones run concurrently</td></tr>
 <tr><td>In-guest fork safety</td><td>N clones: identical output before mitigation, distinct after</td></tr>
-<tr style="background:#E6F0EE"><td><b>M7</b></td><td><b>Readiness barrier</b></td><td><b>Ready withheld until every watcher acknowledges; cost measured</b></td></tr>
+<tr style="background:#E6F0EE"><td><b>Readiness barrier</b></td><td><b>Ready withheld until every watcher acknowledges; cost measured</b></td></tr>
 </table>
+<aside>This is the SRS milestone table in substance, though the ID column itself is not shown — the acceptance criteria are the ones already written down for M0, M6L, M1, M3, M6 and M7 in order.
 
-<aside>This is the SRS milestone table, so the numbering is the project's own and the acceptance criteria are the ones already written down.
+Order matters and is worth explaining even without the labels on screen. The first row establishes the KVM plumbing before any complexity exists. The second needs no virtual machine at all — it runs entirely on the host, which means the security result is banked early and does not depend on the hypervisor being finished. The third then boots a real Linux guest. The fourth adds snapshot, restore and clone. The fifth puts the generation device and guest agent in place. The last row is the barrier itself.
 
-Order matters and is worth explaining. M0 establishes the KVM plumbing before any complexity exists. M6L comes next because it needs no virtual machine at all — it runs entirely on the host, which means the security result is banked early and does not depend on the hypervisor being finished. M1 then boots a real Linux guest. M3 adds snapshot, restore and clone. M6 puts the generation device and guest agent in place. M7 is the barrier itself.
+The last row is highlighted because it is the contribution. Everything above it exists to give it something real to run on.
 
-M7 is highlighted because it is the contribution. Everything above it exists to give it something real to run on.
+Linux boot is the heaviest item and worth naming honestly if asked. Booting Linux means getting the boot parameter block, the memory map and the page tables exactly right, and when any of it is wrong the machine faults with no output at all. That is why the exit diagnostics were built first — every unhandled exit prints the reason, the instruction pointer and the control registers.
 
-M1 is the heaviest item and worth naming honestly if asked. Booting Linux means getting the boot parameter block, the memory map and the page tables exactly right, and when any of it is wrong the machine faults with no output at all. That is why the exit diagnostics were built first — every unhandled exit prints the reason, the instruction pointer and the control registers.
+Snapshot/restore/clone is smaller than it sounds. A snapshot is the memory region and the registers written to a file; a clone is that file mapped copy-on-write, so ten clones do not cost ten times the memory.
 
-M3 is smaller than it sounds. A snapshot is the memory region and the registers written to a file; a clone is that file mapped copy-on-write, so ten clones do not cost ten times the memory.
+This table skips virtio-MMIO, lazy restore and trace-guided prefetch. If asked: those are out of scope for this proposal and listed as future work. Trace-guided prefetch in particular is already published as REAP, so it is not claimed here.
 
-The numbering skips M2, M4 and M5 — virtio-MMIO, lazy restore and trace-guided prefetch. If asked: those are out of scope for this proposal and listed as future work. Trace-guided prefetch in particular is already published as REAP, so it is not claimed here.
-
-The footer is the risk answer in one line. Say it if the schedule comes up.</aside>
+If the milestone IDs come up by name, they are M0, M6L, M1, M3, M6 and M7, in that order — M6L is deliberately early because it needs no VMM, and M7 is the barrier.</aside>
 </section>

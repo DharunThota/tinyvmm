@@ -1,4 +1,4 @@
-<section id="evaluation" style="background:#F7F8F6;color:#16202A;font-family:'IBM Plex Sans', Verdana, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:32px">
+<section id="evaluation" style="background:#F7F8F6;color:#16202A;font-family:'IBM Plex Sans', Verdana, sans-serif;padding:128px;display:flex;flex-direction:column;gap:32px">
 <h2 style="font-size:68px;font-weight:600;line-height:1.1">What will be submitted</h2>
 <p style="font-size:30px;line-height:1.4;color:#4A5568;width:1560px">One repository that builds and tests without root, a demo that shows the failure and the fix, and measurements behind both.</p>
 <div style="background:#FFFFFF;border:2px solid #1D6E63;border-radius:12px;padding:34px 40px;display:flex;flex-direction:column;gap:16px">
@@ -14,14 +14,13 @@
 <p style="font-size:24px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:#5FB3A5">What the demo shows</p>
 <p style="font-size:28px;line-height:1.45;color:#F7F8F6">N clones from one snapshot. With the barrier off, every clone prints the same &ldquo;random&rdquo; value. With it on, each prints a different one &mdash; and no clone is marked ready until it has reseeded.</p>
 </div>
-<p style="position:absolute;left:128px;bottom:64px;font-size:24px;color:#6A7179">The report covers the boot path, the generation-device protocol and the barrier state machine. Every figure regenerates from a CSV by one command.</p>
 <aside>Keep this slide short. It is a list and one sentence, and the sentence is the one that matters.
 
 Walk the deliverables once, without elaborating — they are self-explanatory.
 
 Then the dark box, slowly, because it is the acceptance criterion for the whole project. One snapshot, N clones. Barrier off: every clone prints the same value, which is the vulnerability made visible. Barrier on: each prints a different value, and crucially no clone is announced as ready until it has reseeded. Demonstrating that side by side is the project having done what it set out to do.
 
-The footer carries two commitments worth saying aloud. The report documents the boot path, the device protocol and the barrier state machine, so the design is defensible rather than merely working. And every figure comes from a CSV by one command, so there are no hand-entered numbers anywhere.
+Two commitments worth saying aloud, even though they are not printed on the slide: the final report documents the boot path, the generation-device protocol and the barrier state machine, so the design is defensible rather than merely working; and every figure regenerates from a CSV by one command, so there are no hand-entered numbers anywhere.
 
 If asked what the measurements are: coverage — which random-number consumers actually become unique again after a clone, and which do not — and cost, meaning how long the barrier holds the ready signal back and how that scales with the number of agents waiting.
 

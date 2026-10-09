@@ -288,26 +288,22 @@ If asked why not QEMU or Firecracker: because the contribution is about exactly 
 
   \renewcommand{\arraystretch}{1.25}\scriptsize
   \begin{center}
-  \begin{tabular}{@{}p{9mm}>{\raggedright\arraybackslash}p{35mm}>{\raggedright\arraybackslash}p{84mm}@{}}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{42mm}>{\raggedright\arraybackslash}p{90mm}@{}}
     \toprule
-    {\color{footer}\scriptsize\bfseries ID} &
     {\color{footer}\scriptsize\bfseries DELIVERABLE} &
     {\color{footer}\scriptsize\bfseries ACCEPTANCE CRITERION}\\
     \midrule
-    \textbf{M0}  & KVM skeleton & Hand-assembled guest code executes; port write observed\\
-    \textbf{M6L} & Fork-safety demo, userspace only & Forked processes print identical entropy; shim makes them distinct\\
-    \textbf{M1}  & Linux boot & Kernel messages on stdout via the 8250 UART\\
-    \textbf{M3}  & Snapshot / restore / clone & A VM snapshotted mid-session resumes intact; N clones run concurrently\\
-    \textbf{M6}  & In-guest fork safety & N clones: identical output before mitigation, distinct after\\
+    KVM skeleton & Hand-assembled guest code executes; port write observed\\
+    Fork-safety demo, userspace only & Forked processes print identical entropy; shim makes them distinct\\
+    Linux boot & Kernel messages on stdout via the 8250 UART\\
+    Snapshot / restore / clone & A VM snapshotted mid-session resumes intact; N clones run concurrently\\
+    In-guest fork safety & N clones: identical output before mitigation, distinct after\\
     \midrule
-    \textbf{\color{safe}M7} & \textbf{\color{safe}Readiness barrier} &
+    \textbf{\color{safe}Readiness barrier} &
       \textbf{\color{safe}Ready withheld until every watcher acknowledges; cost measured}\\
     \bottomrule
   \end{tabular}
   \end{center}
-
-  \deckfoot{M6L is independent of the VMM, so the headline security result is not
-    blocked by the hypervisor work.}
 \end{frame}
 \note{This is the SRS milestone table, so the numbering is the project's own and the acceptance criteria are the ones already written down.
 
@@ -321,7 +317,7 @@ M3 is smaller than it sounds. A snapshot is the memory region and the registers 
 
 The numbering skips M2, M4 and M5 --- virtio-MMIO, lazy restore and trace-guided prefetch. If asked: those are out of scope for this proposal and listed as future work. Trace-guided prefetch in particular is already published as REAP, so it is not claimed here.
 
-The footer is the risk answer in one line. Say it if the schedule comes up.}
+If the milestone IDs come up by name, they are M0, M6L, M1, M3, M6 and M7, in that order --- M6L is deliberately early because it needs no VMM, and M7 is the barrier. M6L being independent of the VMM is also the risk answer if the schedule comes up: the headline security result is not blocked by the hypervisor work.}
 
 % ==================================================== 6. DELIVERABLES ========
 \begin{frame}[shrink]{What will be submitted}
@@ -346,8 +342,6 @@ The footer is the risk answer in one line. Say it if the schedule comes up.}
     is marked ready until it has reseeded.
   \end{darkbox}
 
-  \deckfoot{The report covers the boot path, the generation-device protocol and the
-    barrier state machine. Every figure regenerates from a CSV by one command.}
 \end{frame}
 \note{Keep this slide short. It is a list and one sentence, and the sentence is the one that matters.
 
@@ -355,7 +349,7 @@ Walk the deliverables once, without elaborating --- they are self-explanatory.
 
 Then the dark box, slowly, because it is the acceptance criterion for the whole project. One snapshot, N clones. Barrier off: every clone prints the same value, which is the vulnerability made visible. Barrier on: each prints a different value, and crucially no clone is announced as ready until it has reseeded. Demonstrating that side by side is the project having done what it set out to do.
 
-The footer carries two commitments worth saying aloud. The report documents the boot path, the device protocol and the barrier state machine, so the design is defensible rather than merely working. And every figure comes from a CSV by one command, so there are no hand-entered numbers anywhere.
+Two commitments worth saying aloud, even though they are not printed on the slide: the final report documents the boot path, the generation-device protocol and the barrier state machine, so the design is defensible rather than merely working; and every figure regenerates from a CSV by one command, so there are no hand-entered numbers anywhere.
 
 If asked what the measurements are: coverage --- which random-number consumers actually become unique again after a clone, and which do not --- and cost, meaning how long the barrier holds the ready signal back and how that scales with the number of agents waiting.
 
