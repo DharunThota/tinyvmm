@@ -13,3 +13,14 @@
 
 # Generated deck preview (rebuild with docs/presentation/preview.py)
 docs/presentation/preview.html
+
+# LaTeX build artifacts (the PDF is kept; rebuild with latexmk -pdf proposal.tex)
+docs/presentation/latex/*.aux
+docs/presentation/latex/*.log
+docs/presentation/latex/*.nav
+docs/presentation/latex/*.out
+docs/presentation/latex/*.snm
+docs/presentation/latex/*.toc
+docs/presentation/latex/*.fls
+docs/presentation/latex/*.fdb_latexmk
+docs/presentation/latex/*.synctex.gz

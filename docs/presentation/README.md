@@ -94,6 +94,36 @@ typefaces change — not for text edits inside a slide.
 
 Export to PowerPoint or PDF from the deck page's Share menu.
 
+## LaTeX / Beamer version
+
+`latex/proposal.tex` is the same seven slides as a Beamer deck — same content,
+same palette, same speaker notes. Verified: every word on every HTML slide also
+appears in the compiled PDF.
+
+```bash
+cd docs/presentation/latex
+latexmk -pdf proposal.tex        # -> proposal.pdf, 7 pages, 16:9
+```
+
+Needs `beamer`, `tikz`, `booktabs` and the `plex` fonts, all in TeX Live.
+Speaker notes are attached with `\note{}` and hidden by default; uncomment one
+of the `\setbeameroption` lines near the top to render them.
+
+Two traps worth knowing before editing it:
+
+- The class is top-aligned (`[t]`). **Do not add a custom `frametitle`
+  template** — under `[t]` it silently swallows the first paragraph of every
+  frame, which is why the file styles the title with `\setbeamerfont` and
+  `\setbeamercolor` instead. Beamer also centres frame content by default, so
+  an overfull frame spills off the *top* as well as the bottom and loses text
+  with no error.
+- The two dense frames carry `[shrink]`, which auto-scales them to fit. After
+  editing, check the build log for `Overfull \vbox` — any hit means content is
+  being cut off the slide.
+
+Keep this version and the HTML slides in step; they are two renderings of one
+deck, not two decks.
+
 ## Wording conventions in force
 
 - Impersonal throughout: "what will be built", "the gap", "how it will be
