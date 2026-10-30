@@ -4,6 +4,9 @@
 **Next milestone: M6L** (fork-safety demo, userspace only — SRS §5 schedules it
 before M1 deliberately, to bank the headline security result early).
 
+**Scope:** SRS v1.1 (30 Oct 2026). Build order M0 → M6L → M1 → M3 → M6 → M7.
+M2, M4 and M5 are future work. Final demo and report: second week of November 2026.
+
 Host baseline, recorded per SRS A3 / NFR-5 — re-run `./scripts/probe-env.sh` after
 any system update and confirm this still matches:
 

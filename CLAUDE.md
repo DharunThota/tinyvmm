@@ -55,9 +55,9 @@ privileged test will look like a hang and you will waste time debugging correct 
 
 ```
 crates/vmm-core/      KVM setup, vCPU loop, memory, boot protocol
-crates/devices/       UART, virtio-MMIO transport, virtqueue, console, rng, genid
+crates/devices/       UART, genid MMIO device  (virtio-MMIO, virtqueue, console, rng: future work)
 crates/snapshot/      state capture, serialization, restore, CoW clone
-crates/uffd-restore/  userfaultfd paging, trace record/replay, prefetch   (A3)
+crates/uffd-restore/  userfaultfd paging, trace record/replay, prefetch   (future work)
 crates/genid/         generation counter, watcher registry, readiness barrier (S1)
 guest/                vmlinux (pinned), initramfs build, guest agent, LD_PRELOAD shim
 bench/                harnesses + results/*.csv + plotting
@@ -73,21 +73,30 @@ Respect crate boundaries. They exist so edits stay local and so "work only in
 
 Current milestone is recorded in `docs/STATUS.md`. Update it when one completes.
 
+Scope as of SRS v1.1 (30 Oct 2026). In build order:
+
 | ID | Deliverable | Done when |
 |---|---|---|
 | M0 | KVM skeleton | Hand-assembled guest code writes to an I/O port; `cargo test` green |
 | M6L | Fork-safety demo (userspace only, no VMM) | Forked procs print identical entropy; shim makes them distinct |
-| M1 | Linux boot | Kernel messages appear on stdout via the 8250 UART |
-| M2 | virtio-MMIO + console | Shell prompt from initramfs; virtqueue unit tests green |
+| M1 | Linux boot | Kernel messages on stdout via the 8250 UART; shell prompt from the initramfs over serial |
 | M3 | Snapshot / restore / clone | Mid-session snapshot resumes with state intact; N clones run concurrently |
-| M4 | Lazy restore | Probe confirms guest faults reach the uffd handler; guest runs before RAM is populated |
-| M5 | Trace-guided prefetch + fleet seeding | CSV comparing cold / traced / fleet-seeded |
 | M6 | In-guest fork safety | N clones: identical output before mitigation, distinct after |
-| M7 | Readiness barrier | Tradeoff plot: barrier latency vs prefetch aggressiveness |
+| M7 | Readiness barrier | Ready withheld until every watcher acknowledges; cost measured (SRS E4) |
 
-**M4 begins with a probe, before any implementation.** Register a `userfaultfd` over
-guest RAM, run the guest, confirm a fault reaches the handler. If it does not, STOP and
-report — the fallback (`KVM_MEM_READONLY` interception) is a redesign, not a patch.
+**Future work — do not start without being asked:** M2 (virtio-MMIO + console),
+M4 (lazy restore), M5 (trace-guided prefetch + fleet seeding). The generation device is a
+plain MMIO register region and the guest agent reseeds from its UUID, so nothing in scope
+needs virtio. Trace-guided prefetch is published work (REAP); it is not a contribution here.
+
+**Do not claim the readiness barrier as a new idea.** It was proposed in Brooker et al.,
+*Restoring Uniqueness in MicroVM Snapshots* (AWS, 2021). The project's claim is building
+it in the VMM and measuring its cost — see SRS §1.5.
+
+**If M4 is ever picked up, it begins with a probe, before any implementation.** Register
+a `userfaultfd` over guest RAM, run the guest, confirm a fault reaches the handler. If it
+does not, STOP and report — the fallback (`KVM_MEM_READONLY` interception) is a redesign,
+not a patch.
 
 ---
 
