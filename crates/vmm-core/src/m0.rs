@@ -119,8 +119,8 @@ pub fn run_m0_guest() -> Result<RunOutcome, Error> {
 
     let policy = RunPolicy {
         // The payload makes exactly three exits: two IO, one HLT.
-        max_exits: 16,
-        deadline: Duration::from_secs(5),
+        max_exits: Some(16),
+        deadline: Some(Duration::from_secs(5)),
     };
     vm.run(&policy)
 }
