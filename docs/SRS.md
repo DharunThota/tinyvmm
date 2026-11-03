@@ -116,7 +116,7 @@ A VMM is built rather than extending an existing one because the contribution is
 - **Required:** `/dev/kvm` accessible without `sudo` (user in the `kvm` group)
 - **Future work only:** `vm.unprivileged_userfaultfd = 1`, needed by FR-5. `probe-env.sh` checks it but nothing in scope depends on it.
 - **Language:** Rust (stable), using `kvm-ioctls`, `kvm-bindings`, `vm-memory`, `libc`
-- **Guest kernel:** uncompressed `vmlinux` ELF, x86_64, pinned in-repo; Firecracker's published guest kernel is an acceptable source. Record its version: the vDSO `getrandom()` row of E3 needs a guest kernel >= 6.11.
+- **Guest kernel:** uncompressed `vmlinux` ELF, x86_64, pinned by URL and SHA-256 in `scripts/fetch-guest.sh` (not committed: it is 39 MB). Firecracker's CI kernel `vmlinux-5.10.245-no-acpi` is used. Record its version: the vDSO `getrandom()` row of E3 needs a guest kernel >= 6.11.
 - **Guest userspace:** initramfs (CPIO) with BusyBox plus the project's static binaries: guest agent, reseed shim, vulnerability demonstrator
 
 ### 2.3 Design Constraints

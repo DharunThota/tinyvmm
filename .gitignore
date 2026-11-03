@@ -5,7 +5,8 @@
 # Cargo.lock IS committed: NFR-5 (Reproducibility) requires pinned crate versions,
 # and tinyvmm is a binary, not a library.
 
-# Guest kernel image is pinned in-repo from M1 (SRS 2.2) and must NOT be ignored.
+# Guest kernel and BusyBox are pinned by SHA-256 in scripts/fetch-guest.sh and
+# downloaded into guest/cache/, not committed (the kernel is 39 MB).
 
 # Editor / OS noise
 *.swp
@@ -27,3 +28,4 @@ docs/presentation/latex/*.synctex.gz
 
 # Guest-side build output (rebuild with make -C guest)
 /guest/build/
+/guest/cache/

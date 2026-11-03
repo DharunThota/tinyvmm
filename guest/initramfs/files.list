@@ -1,0 +1,19 @@
+# Initramfs contents, in the kernel's gen_init_cpio format. Built by
+# tools/mkcpio.py; paths in the third column are relative to guest/.
+
+dir   /dev        0755 0 0
+# The kernel opens /dev/console for PID 1's stdin/stdout/stderr before running
+# /init (init/main.c, console_on_rootfs). Without it the guest has no console.
+# Character device 5:1 per Documentation/admin-guide/devices.txt.
+nod   /dev/console 0600 0 0 c 5 1
+
+dir   /bin        0755 0 0
+file  /bin/busybox cache/busybox  0755 0 0
+slink /bin/sh     busybox         0777 0 0
+
+dir   /proc       0755 0 0
+dir   /sys        0755 0 0
+dir   /tmp        1777 0 0
+dir   /root       0700 0 0
+
+file  /init       initramfs/init  0755 0 0

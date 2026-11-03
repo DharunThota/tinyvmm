@@ -1,0 +1,16 @@
+#!/bin/sh
+# /init - PID 1 of the tinyvmm guest (SRS FR-2.4, M1).
+#
+# Installs BusyBox's applet links, mounts the pseudo-filesystems, prints a
+# marker the M1 test looks for, then hands the console to an interactive shell.
+
+/bin/busybox --install -s /bin
+mount -t proc     proc     /proc
+mount -t sysfs    sysfs    /sys
+mount -t devtmpfs devtmpfs /dev
+
+echo "tinyvmm-init: userspace reached, kernel $(uname -r)"
+
+export HOME=/root
+export PS1='tinyvmm:\w# '
+exec /bin/sh
