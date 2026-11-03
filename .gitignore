@@ -24,3 +24,6 @@ docs/presentation/latex/*.toc
 docs/presentation/latex/*.fls
 docs/presentation/latex/*.fdb_latexmk
 docs/presentation/latex/*.synctex.gz
+
+# Guest-side build output (rebuild with make -C guest)
+/guest/build/
