@@ -1,0 +1,42 @@
+<section id="problem" style="background:#F7F8F6;color:#16202A;font-family:'IBM Plex Sans', Verdana, sans-serif;padding:128px;display:flex;flex-direction:column;gap:36px">
+<h2 style="font-size:68px;font-weight:600;line-height:1.1">Clones share memory. Memory holds secrets.</h2>
+<p style="font-size:30px;line-height:1.4;color:#4A5568;width:1500px">A snapshot is cloned to start sandboxes fast. Every clone resumes byte-identical &mdash; including the random-number state.</p>
+<div style="position:relative;width:1664px;height:330px">
+<div style="position:absolute;left:470px;top:120px;width:800px;height:100px;background:#FDEEE6;border:2px dashed #C2410C;border-radius:8px"></div>
+<p style="position:absolute;left:470px;top:60px;width:800px;font-size:24px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:#C2410C;text-align:center">Residual unsafe window</p>
+<x-connector x1="100" y1="170" x2="1570" y2="170" head="end" style="color:#16202A;border-width:3px"></x-connector>
+<x-shape kind="ellipse" style="position:absolute;left:141px;top:161px;width:18px;height:18px;background:#16202A"></x-shape>
+<x-shape kind="ellipse" style="position:absolute;left:481px;top:161px;width:18px;height:18px;background:#C2410C"></x-shape>
+<x-shape kind="ellipse" style="position:absolute;left:871px;top:161px;width:18px;height:18px;background:#16202A"></x-shape>
+<x-shape kind="ellipse" style="position:absolute;left:1241px;top:161px;width:18px;height:18px;background:#1D6E63"></x-shape>
+<p style="position:absolute;left:100px;top:232px;width:300px;font-size:24px;line-height:1.4;color:#4A5568"><b style="color:#16202A">t0</b> &mdash; restore begins</p>
+<p style="position:absolute;left:430px;top:232px;width:300px;font-size:24px;line-height:1.4;color:#4A5568"><b style="color:#C2410C">t1</b> &mdash; marked ready, traffic arrives</p>
+<p style="position:absolute;left:820px;top:232px;width:300px;font-size:24px;line-height:1.4;color:#4A5568"><b style="color:#16202A">t2</b> &mdash; kernel pool reseeded</p>
+<p style="position:absolute;left:1190px;top:232px;width:300px;font-size:24px;line-height:1.4;color:#4A5568"><b style="color:#1D6E63">t3</b> &mdash; userspace acknowledges</p>
+</div>
+<div style="display:flex;gap:28px;align-items:stretch">
+<div style="flex:1;background:#FFFFFF;border:1px solid #DDE2E0;border-radius:12px;padding:28px 32px;display:flex;flex-direction:column;gap:10px">
+<p style="font-size:24px;font-weight:600;color:#4A5568">Clone A</p>
+<p style="font-size:30px;font-family:'JetBrains Mono', 'Courier New', monospace">nonce 9f3a7c21b4e8</p>
+</div>
+<div style="flex:1;background:#FFFFFF;border:1px solid #DDE2E0;border-radius:12px;padding:28px 32px;display:flex;flex-direction:column;gap:10px">
+<p style="font-size:24px;font-weight:600;color:#4A5568">Clone B</p>
+<p style="font-size:30px;font-family:'JetBrains Mono', 'Courier New', monospace">nonce 9f3a7c21b4e8</p>
+</div>
+<div style="flex:1;background:#FDEEE6;border:1px solid #C2410C;border-radius:12px;padding:28px 32px;display:flex;flex-direction:column;gap:10px">
+<p style="font-size:24px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:#C2410C">Identical</p>
+<p style="font-size:24px;line-height:1.4;color:#16202A">Reuse an ECDSA nonce and the signing key is recoverable.</p>
+</div>
+</div>
+<aside>The one slide that matters. Walk the timeline left to right, slowly.
+
+t0: the VMM restores the snapshot. t1: the platform marks the clone ready and starts sending it real traffic. t2: the kernel notices the fork and reseeds its random pool. t3: programs inside the guest finally find out and re-seed themselves.
+
+Then the point: nothing makes t1 come after t3. The orange band is time during which a clone is live, serving requests, and still able to hand out a secret that an identical sibling will also hand out. That band is what this project measures and closes.
+
+Why nonce reuse is fatal, if asked: ECDSA signs with a per-signature random nonce. Two signatures under the same key with the same nonce let you solve for the private key with school algebra. Same story for AES-GCM and plaintext. This is not a weakening, it is a full break.
+
+Say plainly: this is a hygiene property, not an attack being mounted against a live system. The adversary is a client that happens to talk to two clones.
+
+Citations if pushed: Garfinkel and Rosenblum named it in 2005; Ristenpart and Yilek demonstrated real TLS and DSA compromise from VM reset in 2010.</aside>
+</section>

@@ -1,0 +1,16 @@
+<section id="cover" data-transition="fade" style="background:#16202A;color:#F7F8F6;font-family:'IBM Plex Sans', Verdana, sans-serif;padding:128px;display:flex;flex-direction:column;justify-content:center;gap:36px">
+<p style="font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#5FB3A5">Project proposal presentation</p>
+<h1 style="font-size:112px;font-weight:600;line-height:1.05;width:1600px">Snapshot-Safe MicroVM</h1>
+<p style="font-size:40px;line-height:1.35;color:#B6C2CE;width:1400px">Hypervisor-enforced fork safety for cloned virtual machines</p>
+<hr style="width:160px;border-top:4px solid #C2410C">
+<div style="display:flex;flex-direction:column;gap:10px">
+<p style="font-size:32px;font-weight:600">Dharun Thota</p>
+<p style="font-size:28px;color:#B6C2CE">2026EET2401 &middot; Cloud Computing &middot; IIT Delhi</p>
+</div>
+<p style="position:absolute;left:128px;bottom:64px;font-size:24px;color:#8A97A3;font-family:'JetBrains Mono', 'Courier New', monospace">tinyvmm &mdash; a virtual machine monitor built directly on Linux KVM</p>
+<aside>Opening line: "When a serverless platform needs a hundred sandboxes in a hurry, it doesn't boot a hundred machines. It takes one snapshot and clones it. That's what makes it fast — and it's also what makes every clone identical, including the parts that were supposed to be random."
+
+Keep this slide to about twenty seconds. Don't read the subtitle aloud; say the sentence above instead, then move on.
+
+If asked what tinyvmm is before slide 4: a small virtual machine monitor written from scratch on the KVM interface — single CPU, no virtio, no borrowed components. The reason for building one rather than using QEMU is that the contribution is a policy about exactly when a clone is declared ready, and owning the monitor is what makes that policy enforceable rather than advisory.</aside>
+</section>

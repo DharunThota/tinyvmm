@@ -1,0 +1,16 @@
+[package]
+name = "vmm-core"
+description = "KVM setup, vCPU loop, guest memory, boot protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kvm-ioctls.workspace = true
+kvm-bindings.workspace = true
+libc.workspace = true
+
+[[bin]]
+name = "tinyvmm-m0"
+path = "src/bin/m0.rs"

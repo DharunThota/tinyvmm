@@ -1,0 +1,378 @@
+% Snapshot-Safe MicroVM - individual project proposal
+% Beamer version of docs/presentation (same content, same palette).
+%
+%   latexmk -pdf proposal.tex          # or: pdflatex proposal.tex (twice)
+%
+% Speaker notes are attached with \note{} and hidden by default.
+% To see them, uncomment ONE of the two lines marked NOTES below.
+
+\documentclass[aspectratio=169,11pt,t]{beamer}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{plex-sans}
+\usepackage{plex-mono}
+\renewcommand{\familydefault}{\sfdefault}
+
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{booktabs}
+\usepackage{array}
+
+% NOTES: uncomment one of these to render the speaker notes.
+% \setbeameroption{show notes}                      % notes interleaved after each slide
+% \setbeameroption{show notes on second screen=right}
+
+% ---------------------------------------------------------------- palette ----
+\definecolor{ink}{HTML}{16202A}
+\definecolor{paper}{HTML}{F7F8F6}
+\definecolor{card}{HTML}{FFFFFF}
+\definecolor{cardborder}{HTML}{DDE2E0}
+\definecolor{muted}{HTML}{4A5568}
+\definecolor{footer}{HTML}{6A7179}
+\definecolor{safe}{HTML}{1D6E63}
+\definecolor{safelight}{HTML}{5FB3A5}
+\definecolor{washsafe}{HTML}{E6F0EE}
+\definecolor{danger}{HTML}{C2410C}
+\definecolor{dangerlight}{HTML}{E8A08A}
+\definecolor{washdanger}{HTML}{FDEEE6}
+\definecolor{ondark}{HTML}{B6C2CE}
+\definecolor{ondarkfaint}{HTML}{8A97A3}
+
+% ------------------------------------------------------------------ theme ----
+\usetheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamercolor{background canvas}{bg=paper}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{frametitle}{fg=ink,bg=}
+\setbeamercolor{itemize item}{fg=safe}
+\setbeamercolor{itemize subitem}{fg=safe}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+% frametitle: beamer's default template is used deliberately.
+% A custom one silently absorbs the first paragraph of each frame
+% when the class is top-aligned (the [t] option). Style it with
+% \setbeamerfont / \setbeamercolor instead.
+\setbeamertemplate{itemize item}{\raisebox{0.18ex}{\scriptsize$\bullet$}}
+\setbeamersize{text margin left=10mm,text margin right=10mm}
+
+% a dark full-bleed frame (cover, closing)
+\newcommand{\darkframe}{%
+  \setbeamercolor{background canvas}{bg=ink}%
+  \setbeamercolor{normal text}{fg=paper}%
+  \usebeamercolor[fg]{normal text}}
+
+% small caps-ish label
+\newcommand{\slabel}[2]{{\color{#1}\footnotesize\bfseries\MakeUppercase{#2}}}
+
+% a bordered content card
+\newenvironment{cardbox}[1][cardborder]{%
+  \begin{tikzpicture}\node[draw=#1,line width=0.4mm,fill=card,rounded corners=3mm,
+    inner sep=3.2mm,text width=0.955\textwidth,align=left]\bgroup}%
+  {\egroup;\end{tikzpicture}}
+
+% a dark content card
+\newenvironment{darkbox}{%
+  \begin{tikzpicture}\node[fill=ink,rounded corners=3mm,
+    inner sep=3.2mm,text width=0.955\textwidth,align=left,text=paper]\bgroup}%
+  {\egroup;\end{tikzpicture}}
+
+% a left-ruled callout
+\newenvironment{rulebox}[1]{%
+  \def\rbrule{#1}%
+  \begin{tikzpicture}
+  \node[fill=card,inner sep=3.2mm,text width=0.95\textwidth,align=left](RB)\bgroup}%
+  {\egroup;\draw[\rbrule,line width=1.6mm]([xshift=0.8mm]RB.north west)--([xshift=0.8mm]RB.south west);
+  \end{tikzpicture}}
+
+\newcommand{\deckfoot}[1]{%
+  \vfill{\color{footer}\scriptsize #1\par}\vspace{1mm}}
+
+\title{Snapshot-Safe MicroVM}
+\author{Dharun Thota}
+\date{}
+
+\begin{document}
+
+% =========================================================== 1. COVER ========
+{
+\darkframe
+\begin{frame}[plain]
+  \vfill
+  \slabel{safelight}{Project proposal presentation}\\[5mm]
+  {\fontsize{30}{34}\selectfont\bfseries Snapshot-Safe MicroVM\par}\vspace{4mm}
+  {\color{ondark}\Large Hypervisor-enforced fork safety for cloned virtual machines\par}
+  \vspace{5mm}
+  {\color{danger}\rule{34mm}{1.2mm}}\\[5mm]
+  {\large\bfseries Dharun Thota}\\[1.5mm]
+  {\color{ondark}2026EET2401 $\cdot$ Cloud Computing $\cdot$ IIT Delhi}
+  \vfill
+  {\color{ondarkfaint}\ttfamily\scriptsize tinyvmm --- a virtual machine monitor built directly on Linux KVM\par}
+\end{frame}
+\note{Opening line: "When a serverless platform needs a hundred sandboxes in a hurry, it doesn't boot a hundred machines. It takes one snapshot and clones it. That's what makes it fast --- and it's also what makes every clone identical, including the parts that were supposed to be random."
+
+Keep this slide to about twenty seconds. Don't read the subtitle aloud; say the sentence above instead, then move on.
+
+If asked what tinyvmm is before slide 4: a small virtual machine monitor written from scratch on the KVM interface --- single CPU, no virtio, no borrowed components. The reason for building one rather than using QEMU is that the contribution is a policy about exactly when a clone is declared ready, and owning the monitor is what makes that policy enforceable rather than advisory.}
+}
+
+% ========================================================= 2. PROBLEM ========
+\begin{frame}{Clones share memory. Memory holds secrets.}
+  {\color{muted}\small A snapshot is cloned to start sandboxes fast. Every clone
+  resumes byte-identical --- including the random-number state.\par}
+  \vspace{4mm}
+
+  \begin{center}
+  \resizebox{\textwidth}{!}{%
+  \begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize]
+    % unsafe window band
+    \fill[washdanger] (42,-3.5) rectangle (115,5.5);
+    \draw[danger,dashed,line width=0.35mm,rounded corners=1mm]
+      (42,-3.5) rectangle (115,5.5);
+    \node[danger,font=\scriptsize\bfseries] at (78.5,8.5)
+      {RESIDUAL UNSAFE WINDOW};
+    % timeline
+    \draw[ink,line width=0.45mm,-{Latex[length=2.2mm,width=1.8mm]}] (5,1) -- (150,1);
+    % ticks
+    \fill[ink]    (15,1)  circle (1.15);
+    \fill[danger] (45,1)  circle (1.15);
+    \fill[ink]    (80,1)  circle (1.15);
+    \fill[safe]   (112,1) circle (1.15);
+    % labels: 29mm wide, anchored 30mm+ apart, so none can run into the next
+    \node[below right,text width=29mm,align=left,inner sep=0,text=muted] at (10,-6)
+      {{\color{ink}\bfseries t0} --- restore begins};
+    \node[below right,text width=29mm,align=left,inner sep=0,text=muted] at (40,-6)
+      {{\color{danger}\bfseries t1} --- marked ready, traffic arrives};
+    \node[below right,text width=29mm,align=left,inner sep=0,text=muted] at (75,-6)
+      {{\color{ink}\bfseries t2} --- kernel pool reseeded};
+    \node[below right,text width=29mm,align=left,inner sep=0,text=muted] at (107,-6)
+      {{\color{safe}\bfseries t3} --- userspace acknowledges};
+  \end{tikzpicture}}
+  \end{center}
+  \vspace{3mm}
+
+  \begin{center}
+  \resizebox{0.96\textwidth}{!}{%
+  \begin{tikzpicture}[font=\small]
+    \node[draw=cardborder,fill=card,rounded corners=2mm,inner sep=3.5mm,
+          text width=34mm,align=left] (a) at (0,0)
+      {{\color{muted}\scriptsize\bfseries Clone A}\\[1.5mm]{\ttfamily nonce 9f3a7c21b4e8}};
+    \node[draw=cardborder,fill=card,rounded corners=2mm,inner sep=3.5mm,
+          text width=34mm,align=left,right=3mm of a] (b)
+      {{\color{muted}\scriptsize\bfseries Clone B}\\[1.5mm]{\ttfamily nonce 9f3a7c21b4e8}};
+    \node[draw=danger,fill=washdanger,rounded corners=2mm,inner sep=3.5mm,
+          text width=42mm,align=left,right=3mm of b] (c)
+      {{\color{danger}\scriptsize\bfseries IDENTICAL}\\[1.5mm]\scriptsize Reuse an ECDSA
+       nonce and the signing key is recoverable.};
+  \end{tikzpicture}}
+  \end{center}
+\end{frame}
+\note{The one slide that matters. Walk the timeline left to right, slowly.
+
+t0: the VMM restores the snapshot. t1: the platform marks the clone ready and starts sending it real traffic. t2: the kernel notices the fork and reseeds its random pool. t3: programs inside the guest finally find out and re-seed themselves.
+
+Then the point: nothing makes t1 come after t3. The orange band is time during which a clone is live, serving requests, and still able to hand out a secret that an identical sibling will also hand out. That band is what this project measures and closes.
+
+Why nonce reuse is fatal, if asked: ECDSA signs with a per-signature random nonce. Two signatures under the same key with the same nonce let you solve for the private key with school algebra. Same story for AES-GCM and plaintext. This is not a weakening, it is a full break.
+
+Say plainly: this is a hygiene property, not an attack being mounted against a live system. The adversary is a client that happens to talk to two clones.
+
+Citations if pushed: Garfinkel and Rosenblum named it in 2005; Ristenpart and Yilek demonstrated real TLS and DSA compromise from VM reset in 2010.}
+
+% =================================================== 3. LITERATURE ===========
+\begin{frame}[shrink]{Literature survey}
+  \begin{darkbox}
+    \slabel{safelight}{The paper that owns this space}\\[3mm]
+    {\normalsize\bfseries Restoring Uniqueness in MicroVM Snapshots}\\[2mm]
+    {\color{ondark}\scriptsize Brooker, Catangiu, Danilov, Graf, MacCarthaigh and Sandu --- AWS, 2021}\\[2.5mm]
+    {\color{ondark}\footnotesize Proposes two {\color{paper}\bfseries kernel} interfaces:
+      {\color{paper}\bfseries SysGenId}, a userspace generation counter with
+      acknowledgement, and {\color{paper}\bfseries\ttfamily MADV\_WIPEONSUSPEND},
+      to erase marked pages before a snapshot. Reached v7 on the Linux kernel
+      mailing list. {\color{dangerlight}\bfseries Never merged.}}\\[2.5mm]
+    {\footnotesize\itshape \S3.3 --- ``\dots\ intended for serverless and container control
+      planes, which want to confirm that all application code has detected and
+      reacted to the new SysGenId before sending an invoke.''}
+  \end{darkbox}
+  \vspace{2mm}
+
+  \begin{rulebox}{danger}
+    \slabel{danger}{The gap}\\[2mm]
+    \footnotesize The kernel can make one guest process wait for another. It cannot
+    withhold the signal that tells an orchestrator to route traffic --- it does
+    not own that signal. The VMM does: it creates the clone and it answers the
+    control plane. So the gate belongs in the VMM, and that is where this project
+    puts it.
+  \end{rulebox}
+
+  \deckfoot{Also surveyed --- the problem: Garfinkel \& Rosenblum (HotOS'05),
+    Ristenpart \& Yilek (NDSS'10), Everspaugh et al.\ (S\&P'14). What ships today:
+    VM Generation ID (2012) and Linux vmgenid (5.18) reseed the kernel pool;
+    vDSO getrandom (6.11) covers one userspace path; CRaC and Lambda SnapStart
+    are voluntary and per-runtime.}
+\end{frame}
+\note{This is the slide that decides whether the project sounds informed. The structure is deliberate: one paper, read properly, then the gap.
+
+The dark box: AWS published this in 2021. They identified exactly this problem and proposed two fixes, both as Linux kernel interfaces. SysGenId would give userspace a generation counter it must acknowledge. MADV\_WIPEONSUSPEND would let an application mark secrets to be erased before the snapshot is taken. Both reached version seven on the kernel mailing list. Neither was merged --- maintainers did not want to expose that interface or track acknowledgements inside the kernel.
+
+Read the quote aloud. It matters because it shows the barrier idea is credited to them, not claimed here. Volunteering that removes the strongest objection anyone can raise.
+
+The orange box is the argument, and it is structural rather than clever. Even if SysGenId had merged, its wait was inside the guest: one process waiting on other processes. The thing that actually needs holding back is the signal that makes an orchestrator send traffic to the clone, and the kernel is not party to that conversation. The VMM created the clone and the VMM answers the control plane, so it is the only place the gate can bind.
+
+The footer exists so nobody thinks only one paper was read. Mention it in a sentence: the problem has a twenty-year lineage, and three mitigations ship today, each covering part of it.
+
+If asked what is left to contribute: the kernel declined the proposal, no open VMM implements it, and nobody has measured what it costs. Building it and measuring it is the contribution.}
+
+% ================================================== 4. ARCHITECTURE ==========
+\begin{frame}{Techniques and architecture}
+  {\color{muted}\small Direct KVM ioctls $\cdot$ the Linux boot protocol $\cdot$
+  an MMIO device for the generation ID $\cdot$ an I/O port for acknowledgement
+  $\cdot$ a barrier state machine in the VMM.\par}
+  \vspace{3mm}
+
+  \begin{center}
+  \resizebox{\textwidth}{!}{%
+  \begin{tikzpicture}[font=\scriptsize,
+      party/.style={draw=cardborder,fill=card,line width=0.35mm,rounded corners=2mm,
+                    inner sep=3mm,text width=30mm,align=left}]
+    \node[party] (orc) at (0,0)
+      {{\small\bfseries Orchestrator}\\[1.5mm]{\color{muted}Sends traffic only once
+       the clone is ready}};
+
+    \node[fill=ink,rounded corners=2mm,inner sep=4mm,text width=46mm,align=left,
+          text=paper,right=26mm of orc] (vmm)
+      {\slabel{safelight}{What will be built}\\[2mm]
+       {\large\bfseries tinyvmm}\\[2mm]
+       {\color{ondark}
+       $\bullet$~KVM setup, Linux boot, vCPU loop\\[0.8mm]
+       $\bullet$~Snapshot, restore, clone\\[0.8mm]
+       {\color{paper}$\bullet$~Generation-ID MMIO device}\\[0.8mm]
+       {\color{paper}$\bullet$~Watcher registry}\\[0.8mm]
+       {\color{paper}$\bullet$~Barrier: strict / timeout / off}}};
+
+    \node[party,right=26mm of vmm] (gst)
+      {{\small\bfseries Guest agent}\\[1.5mm]{\color{muted}Reads the generation,
+       reseeds, acknowledges}};
+
+    \draw[safe,line width=0.4mm,-{Latex[length=2mm,width=1.6mm]}]
+      ([yshift=5mm]vmm.east) -- node[above,text=safe,font=\scriptsize\bfseries,
+      pos=0.5,align=center]{1 $\cdot$ read\\generation} ([yshift=5mm]gst.west);
+    \draw[safe,line width=0.4mm,-{Latex[length=2mm,width=1.6mm]}]
+      ([yshift=-7mm]gst.west) -- node[below,text=safe,font=\scriptsize\bfseries,
+      pos=0.5]{2 $\cdot$ acknowledge} ([yshift=-7mm]vmm.east);
+    \draw[danger,line width=0.4mm,-{Latex[length=2mm,width=1.6mm]}]
+      (vmm.west) -- node[above,text=danger,font=\scriptsize\bfseries,pos=0.5,
+      align=center]{3 $\cdot$ ready,\\gated on 2} (orc.east);
+  \end{tikzpicture}}
+  \end{center}
+\end{frame}
+\note{Walk the arrows in order, 1 then 2 then 3.
+
+1: after a clone, the VMM has incremented the generation counter and generated a fresh UUID. The guest agent reads them through a memory-mapped register, and that read leaves the guest and arrives in the VMM as an MMIO exit.
+
+2: the agent mixes the fresh value into the system's random pool and writes the generation number back as an acknowledgement. That is a port write, which also arrives in the VMM.
+
+3: only now does the VMM release the ready signal. Arrow 3 is orange because it is the one being held back. That is the whole mechanism: arrow 3 cannot happen before arrow 2.
+
+The guest agent is a small static program in the initramfs, not a kernel module, so nothing out-of-tree sits on the critical path.
+
+The generation device is a plain memory-mapped register region rather than a virtio device, so there are no virtqueues anywhere in the project. That is a deliberate simplification: the device needs to expose a counter and a UUID, and an MMIO region does that in a few lines.
+
+If asked why not QEMU or Firecracker: because the contribution is about exactly when the ready signal is released, and that is monitor-side policy. Owning the monitor is what makes it controllable.}
+
+% ========================================================== 5. PLAN ==========
+\begin{frame}{How it will be built}
+  {\color{muted}\small Six milestones, each ending in something that runs.
+  No phase leaves the tree in a state where nothing works.\par}
+  \vspace{4mm}
+
+  \renewcommand{\arraystretch}{1.25}\scriptsize
+  \begin{center}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{42mm}>{\raggedright\arraybackslash}p{90mm}@{}}
+    \toprule
+    {\color{footer}\scriptsize\bfseries DELIVERABLE} &
+    {\color{footer}\scriptsize\bfseries ACCEPTANCE CRITERION}\\
+    \midrule
+    KVM skeleton & Hand-assembled guest code executes; port write observed\\
+    Fork-safety demo, userspace only & Forked processes print identical entropy; shim makes them distinct\\
+    Linux boot & Kernel messages on stdout via the 8250 UART\\
+    Snapshot / restore / clone & A VM snapshotted mid-session resumes intact; N clones run concurrently\\
+    In-guest fork safety & N clones: identical output before mitigation, distinct after\\
+    \midrule
+    \textbf{\color{safe}Readiness barrier} &
+      \textbf{\color{safe}Ready withheld until every watcher acknowledges; cost measured}\\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+\end{frame}
+\note{This is the SRS milestone table, so the numbering is the project's own and the acceptance criteria are the ones already written down.
+
+Order matters and is worth explaining. M0 establishes the KVM plumbing before any complexity exists. M6L comes next because it needs no virtual machine at all --- it runs entirely on the host, which means the security result is banked early and does not depend on the hypervisor being finished. M1 then boots a real Linux guest. M3 adds snapshot, restore and clone. M6 puts the generation device and guest agent in place. M7 is the barrier itself.
+
+M7 is highlighted because it is the contribution. Everything above it exists to give it something real to run on.
+
+M1 is the heaviest item and worth naming honestly if asked. Booting Linux means getting the boot parameter block, the memory map and the page tables exactly right, and when any of it is wrong the machine faults with no output at all. That is why the exit diagnostics were built first --- every unhandled exit prints the reason, the instruction pointer and the control registers.
+
+M3 is smaller than it sounds. A snapshot is the memory region and the registers written to a file; a clone is that file mapped copy-on-write, so ten clones do not cost ten times the memory.
+
+The numbering skips M2, M4 and M5 --- virtio-MMIO, lazy restore and trace-guided prefetch. If asked: those are out of scope for this proposal and listed as future work. Trace-guided prefetch in particular is already published as REAP, so it is not claimed here.
+
+If the milestone IDs come up by name, they are M0, M6L, M1, M3, M6 and M7, in that order --- M6L is deliberately early because it needs no VMM, and M7 is the barrier. M6L being independent of the VMM is also the risk answer if the schedule comes up: the headline security result is not blocked by the hypervisor work.}
+
+% ==================================================== 6. DELIVERABLES ========
+\begin{frame}[shrink]{What will be submitted}
+  {\color{muted}\small One repository that builds and tests without root, a
+  demo that shows the failure and the fix, and measurements behind both.\par}
+  \vspace{4mm}
+
+  \begin{cardbox}[safe]
+    \slabel{safe}{Deliverables}\\[2mm]
+    \footnotesize
+    $\bullet$~tinyvmm: boots Linux, snapshots, restores and clones\\[1mm]
+    $\bullet$~Generation-ID device, guest agent and readiness barrier\\[1mm]
+    $\bullet$~Fork-safety demo across N clones\\[1mm]
+    $\bullet$~CSVs, plots generated from them, and the final report
+  \end{cardbox}
+  \vspace{2mm}
+
+  \begin{darkbox}
+    \slabel{safelight}{What the demo shows}\\[2mm]
+    \footnotesize N clones from one snapshot. With the barrier off, every clone prints the
+    same ``random'' value. With it on, each prints a different one --- and no clone
+    is marked ready until it has reseeded.
+  \end{darkbox}
+
+\end{frame}
+\note{Keep this slide short. It is a list and one sentence, and the sentence is the one that matters.
+
+Walk the deliverables once, without elaborating --- they are self-explanatory.
+
+Then the dark box, slowly, because it is the acceptance criterion for the whole project. One snapshot, N clones. Barrier off: every clone prints the same value, which is the vulnerability made visible. Barrier on: each prints a different value, and crucially no clone is announced as ready until it has reseeded. Demonstrating that side by side is the project having done what it set out to do.
+
+Two commitments worth saying aloud, even though they are not printed on the slide: the final report documents the boot path, the generation-device protocol and the barrier state machine, so the design is defensible rather than merely working; and every figure regenerates from a CSV by one command, so there are no hand-entered numbers anywhere.
+
+If asked what the measurements are: coverage --- which random-number consumers actually become unique again after a clone, and which do not --- and cost, meaning how long the barrier holds the ready signal back and how that scales with the number of agents waiting.
+
+If asked what happens if a milestone slips: the earlier ones still demo, and what is unfinished gets reported rather than rushed.}
+
+% ======================================================== 7. THANKS =========
+{
+\darkframe
+\begin{frame}[plain]
+  \vfill
+  {\fontsize{30}{34}\selectfont\bfseries Thank you\par}
+  \vspace{5mm}
+  {\color{danger}\rule{34mm}{1.2mm}}\\[6mm]
+  {\LARGE\bfseries Dharun Thota}\\[2.5mm]
+  {\color{ondark}\Large 2026EET2401}\\[2mm]
+  {\color{ondarkfaint}Cloud Computing $\cdot$ IIT Delhi}
+  \vfill
+\end{frame}
+\note{Stop talking here and take questions. Do not summarise the deck again.
+
+If there is a pause, the one-line restatement is: AWS proposed this mechanism for the kernel in 2021 and it was never merged; this project builds it in the virtual machine monitor instead, where the party that creates the clone can actually enforce it, and measures what it costs.
+
+The three questions most likely to come: whether the kernel already solves this (name the vDSO getrandom generation counter yourself before conceding the parts it covers), why the monitor rather than a readiness probe (concede the effect is the same with a cooperating guest, then argue placement), and whether this is an attack (no --- it is a hygiene property, say so plainly and do not inflate it).}
+}
+
+\end{document}
