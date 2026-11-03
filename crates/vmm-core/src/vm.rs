@@ -226,12 +226,14 @@ impl Vm {
 
         let regs = kvm_regs {
             rip: entry_ip,
-            // Bit 1 of RFLAGS is reserved and must be 1. KVM rejects a guest state
-            // with it clear, and the failure surfaces as KVM_EXIT_FAIL_ENTRY with
-            // no obvious cause — a classic first-VMM trap.
+            // Bit 1 of RFLAGS is reserved and always reads as 1.
             //
             // Source: Intel SDM Vol. 1 §3.4.3, "EFLAGS Register" (bit 1 reserved,
-            // always set).
+            // always set). Hardware VM entry rejects a guest state with it clear,
+            // but KVM never lets that happen: KVM_SET_REGS ORs the bit in
+            // (X86_EFLAGS_FIXED in arch/x86/kvm/x86.c), so writing 0 here would be
+            // silently corrected to 0x2 — verified on this host. It is set
+            // explicitly anyway so the value installed is the value the guest sees.
             rflags: 0x0000_0000_0000_0002,
             // Everything else explicitly zeroed: the payload must not depend on
             // register state it did not set itself (NFR-3, determinism).

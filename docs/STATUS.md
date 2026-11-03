@@ -5,14 +5,14 @@
 before M1 deliberately, to bank the headline security result early).
 
 **Scope:** SRS v1.1 (30 Oct 2026). Build order M0 → M6L → M1 → M3 → M6 → M7.
-M2, M4 and M5 are future work. Final demo and report: second week of November 2026.
+M2, M4 and M5 are future work. **Target: complete by 15 Nov 2026; hard deadline 30 Nov 2026.**
 
 Host baseline, recorded per SRS A3 / NFR-5 — re-run `./scripts/probe-env.sh` after
 any system update and confirm this still matches:
 
 | Item | Value |
 |---|---|
-| Host kernel | `7.2.4-arch1-2` |
+| Host kernel | `7.2.14-arch1-1` (was `7.2.4-arch1-2` at M0; re-probed 3 Nov, all checks pass) |
 | CPU virtualization | Intel VT-x (vmx) |
 | `/dev/kvm` | openable O_RDWR unprivileged |
 | `vm.unprivileged_userfaultfd` | `1` |

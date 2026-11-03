@@ -5,7 +5,7 @@
 **Version:** 1.1
 **Date:** 30 October 2026
 **Course:** Cloud Computing — Individual Project
-**Final demo and report:** second week of November 2026
+**Target completion:** 15 November 2026 · **Hard deadline:** 30 November 2026
 
 ---
 
@@ -240,7 +240,7 @@ Kept for continuity of numbering. Not built for this submission; see §0, item 1
 | 4 | **M3** | Snapshot / restore / clone | A VM snapshotted mid-session resumes intact; N clones run concurrently | Planned |
 | 5 | **M6** | In-guest fork safety | N clones: identical output before mitigation, distinct after | Planned |
 | 6 | **M7** | Readiness barrier | Ready withheld until every watcher acknowledges; cost measured (E4) | Planned |
-| — | ★ | **Final demo + report** | The demo in §8, item 6 | 2nd week of Nov 2026 |
+| — | ★ | **Final demo + report** | The demo in §8, item 6 | Target 15 Nov · deadline 30 Nov |
 
 ### 5.2 Future work
 
