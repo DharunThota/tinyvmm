@@ -1,8 +1,8 @@
 # Project status
 
-**Current milestone: M6L — complete.**
-**Next milestone: M1** (Linux boot: kernel messages over the 8250 UART, then a
-shell prompt from the initramfs).
+**Current milestone: M1 — acceptance test passes on branch `m1-linux-boot`;
+awaiting verification before merge.**
+**Next milestone: M3** (eager snapshot / restore / CoW clone).
 
 **Scope:** SRS v1.1 (30 Oct 2026). Build order M0 → M6L → M1 → M3 → M6 → M7.
 M2, M4 and M5 are future work. **Target: complete by 15 Nov 2026; hard deadline 30 Nov 2026.**
@@ -18,6 +18,70 @@ any system update and confirm this still matches:
 | `vm.unprivileged_userfaultfd` | `1` |
 | rustc / cargo | 1.98.0 |
 | KVM API version | 12 |
+
+---
+
+## M1 — Linux boot ✅ (pending merge)
+
+**Acceptance criterion:** kernel messages on stdout via the 8250 UART; shell
+prompt from the initramfs over serial. Met on 3 Nov, checkpoint A and B both
+on day one. No backup-plan tier was needed.
+
+Run it: `./scripts/run-guest.sh` (type `reboot -f` to stop the VM cleanly).
+
+Delivered (branch `m1-linux-boot`):
+
+- `scripts/fetch-guest.sh`: pinned, SHA-256-checked kernel (Firecracker CI
+  5.10.245, no ACPI) and BusyBox 1.35.0 (musl) into `guest/cache/`.
+- `guest/initramfs/` + `guest/tools/mkcpio.py`: rootless, deterministic newc
+  initramfs (`make -C guest initramfs`).
+- `crates/devices/src/serial.rs`: 16550A UART for COM1 (FR-3.1), 13 tests.
+- `crates/vmm-core/src/boot.rs`: 64-bit boot protocol — ELF loader, zero page,
+  e820, cmdline, initrd, identity-mapped page tables, GDT/IDT, long-mode
+  registers. 10 tests.
+- `Platform::Pc` in `vm.rs`: in-kernel PIC/IOAPIC/LAPIC, PIT, CPUID, LAPIC
+  virtual-wire mode, FPU init, `IA32_MISC_ENABLE` fast strings; watchdog thread
+  that kicks `KVM_RUN` at the deadline (needed because HLT no longer exits).
+- `crates/vmm-core/src/pc.rs`: PC I/O bus (COM1, i8042 reset → clean stop).
+- `crates/vmm-core/src/irq.rs`: interrupt lines over `KVM_IRQFD`.
+- `crates/vmm-core/src/bin/tinyvmm.rs`: the `tinyvmm` command.
+- C5 diagnostic now also dumps the six words at RSP (an exception frame, when
+  stopped at an exception entry).
+- `crates/vmm-core/tests/m1_linux_boot.rs`: drives the real binary — banner,
+  `/init` marker, prompt, a command evaluated by the guest shell
+  (`echo m1-$((6*7))` → `m1-42`), `reboot -f` → exit 0, no panic.
+
+### The one real bug: a missing MSR
+
+The first boot printed messages up to `HugeTLB registered`, then hung in a
+page-fault loop. How it was found, all evidence-driven (CLAUDE.md rule 2):
+
+1. Watchdog sampling: same RIP (`asm_exc_page_fault`) and CR2, no exits.
+2. Exception frame from the new stack dump: a per-CPU read faulting.
+3. Page walk: the direct-map PDPT (phys `0x2600000`, the kernel's `__brk_base`)
+   had its only entry cleared.
+4. A host thread polling that word timed it: cleared at ~64 ms.
+5. A hardware write watchpoint (`KVM_SET_GUEST_DEBUG`) on it stopped the guest
+   in `memmove`, called from printk's `record_print_text`, with a length of
+   about −1 MiB.
+
+Cause: tinyvmm did not set `IA32_MISC_ENABLE.FastStrings` (firmware does, and so
+does Firecracker). Linux then clears ERMS, but host-passthrough CPUID still says
+FSRM. 5.10's `__memmove` patches out its short-copy check because of FSRM, but
+does not patch in `rep movsb`, which needs ERMS, so any copy under 32 bytes
+underflows its length. Fix: set the MSR in `setup_pc_vcpu`. Mutation-checked:
+without it the M1 test fails at the VMM deadline with a C5 diagnostic.
+
+### Verification
+
+```
+cargo test --workspace         # 47 tests, all pass, unprivileged (1.4 s for the boot test)
+cargo clippy --workspace --all-targets -- -D warnings   # clean
+./scripts/run-guest.sh         # interactive shell
+```
+
+Known cosmetic: BusyBox's shell queries the cursor position (`ESC[6n`) at each
+prompt; on a pipe it shows as `[6n`.
 
 ---
 

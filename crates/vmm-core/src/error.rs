@@ -55,6 +55,43 @@ pub enum Error {
     GetRegs(kvm_ioctls::Error),
     SetRegs(kvm_ioctls::Error),
 
+    /// `KVM_CREATE_IRQCHIP` failed (in-kernel PIC, IOAPIC and LAPIC).
+    CreateIrqchip(kvm_ioctls::Error),
+
+    /// `KVM_CREATE_PIT2` failed (in-kernel 8254 timer).
+    CreatePit(kvm_ioctls::Error),
+
+    /// `KVM_GET_SUPPORTED_CPUID` or `KVM_SET_CPUID2` failed.
+    Cpuid(kvm_ioctls::Error),
+
+    /// `KVM_GET_LAPIC` or `KVM_SET_LAPIC` failed.
+    Lapic(kvm_ioctls::Error),
+
+    /// `KVM_SET_FPU` failed.
+    SetFpu(kvm_ioctls::Error),
+
+    /// `KVM_SET_MSRS` failed (`Some`), or KVM accepted fewer MSRs than given
+    /// (`None`).
+    SetMsrs(Option<kvm_ioctls::Error>),
+
+    /// Creating an eventfd or registering it with `KVM_IRQFD` failed.
+    Irqfd(std::io::Error),
+
+    /// Installing the signal handler the watchdog uses to interrupt `KVM_RUN`.
+    SignalSetup(std::io::Error),
+
+    /// The kernel image is not a loadable x86-64 `vmlinux`.
+    InvalidKernel(String),
+
+    /// The kernel's segments extend past the end of guest RAM.
+    KernelTooLarge { needed: u64, ram: u64 },
+
+    /// The initramfs does not fit between the kernel and the end of guest RAM.
+    InitrdTooLarge { size: u64, ram: u64, kernel_end: u64 },
+
+    /// The kernel command line exceeds `COMMAND_LINE_SIZE`, or contains a NUL.
+    CmdlineTooLong { len: usize, max: usize },
+
     /// `KVM_RUN` itself returned an error.
     KvmRun { source: kvm_ioctls::Error, diagnostic: Box<ExitDiagnostic> },
 
@@ -112,6 +149,28 @@ impl fmt::Display for Error {
             Error::SetSregs(e) => write!(f, "KVM_SET_SREGS failed: {e}"),
             Error::GetRegs(e) => write!(f, "KVM_GET_REGS failed: {e}"),
             Error::SetRegs(e) => write!(f, "KVM_SET_REGS failed: {e}"),
+            Error::CreateIrqchip(e) => write!(f, "KVM_CREATE_IRQCHIP failed: {e}"),
+            Error::CreatePit(e) => write!(f, "KVM_CREATE_PIT2 failed: {e}"),
+            Error::Cpuid(e) => write!(f, "configuring guest CPUID failed: {e}"),
+            Error::Lapic(e) => write!(f, "configuring the local APIC failed: {e}"),
+            Error::SetFpu(e) => write!(f, "KVM_SET_FPU failed: {e}"),
+            Error::SetMsrs(Some(e)) => write!(f, "KVM_SET_MSRS failed: {e}"),
+            Error::SetMsrs(None) => write!(f, "KVM_SET_MSRS did not accept every boot MSR"),
+            Error::Irqfd(e) => write!(f, "setting up an irqfd interrupt line failed: {e}"),
+            Error::SignalSetup(e) => write!(f, "installing the vCPU kick signal handler failed: {e}"),
+            Error::InvalidKernel(why) => write!(f, "cannot load the kernel image: {why}"),
+            Error::KernelTooLarge { needed, ram } => write!(
+                f,
+                "kernel needs guest memory up to 0x{needed:x}, but RAM ends at 0x{ram:x}; give the VM more memory"
+            ),
+            Error::InitrdTooLarge { size, ram, kernel_end } => write!(
+                f,
+                "initramfs of {size} bytes does not fit between the kernel (ends 0x{kernel_end:x}) and the end of RAM (0x{ram:x})"
+            ),
+            Error::CmdlineTooLong { len, max } => write!(
+                f,
+                "kernel command line is {len} bytes (or contains a NUL); the limit is {max}"
+            ),
             Error::KvmRun { source, diagnostic } => {
                 write!(f, "KVM_RUN failed: {source}\n{diagnostic}")
             }
@@ -131,7 +190,10 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::MmapGuestMemory(e) => Some(e),
+            Error::MmapGuestMemory(e) | Error::Irqfd(e) | Error::SignalSetup(e) => Some(e),
+            Error::CreateIrqchip(e) | Error::CreatePit(e) | Error::Cpuid(e) | Error::Lapic(e) | Error::SetFpu(e) => Some(e),
+            Error::SetMsrs(Some(e)) => Some(e),
+            Error::SetMsrs(None) => None,
             Error::OpenKvm(e)
             | Error::CreateVm(e)
             | Error::CreateVcpu(e)

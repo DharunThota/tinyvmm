@@ -1,19 +1,29 @@
 //! KVM plumbing: open the device, create a VM and one vCPU, register guest RAM,
-//! and run the `KVM_RUN` loop (FR-1.1, FR-1.2, FR-1.5, FR-1.6).
+//! and run the `KVM_RUN` loop (FR-1.1 to FR-1.6).
 //!
-//! Scope note: this is the M0 skeleton. FR-1.3's irqchip/PIT and FR-1.4's CPUID
-//! filtering are deliberately absent — a 16-bit real-mode payload that writes to
-//! an I/O port and halts needs neither, and adding them now would be untested
-//! code carried into M1. They land with the Linux boot path.
+//! Two platforms share this code:
+//!
+//! - [`Platform::Bare`] (M0): no interrupt controller and no CPUID setup. A
+//!   hand-written real-mode payload needs neither, and with no in-kernel LAPIC,
+//!   `HLT` reaches userspace as `KVM_EXIT_HLT`, which is how M0 ends.
+//! - [`Platform::Pc`] (M1 onward): the in-kernel PIC, IOAPIC and LAPIC, the 8254
+//!   timer, CPUID, LAPIC wiring and FPU state - what a Linux guest needs. Here
+//!   `HLT` is handled inside the kernel and never exits to userspace.
 //!
 //! Constraint C1: exactly one vCPU, everywhere, for the life of the project.
 
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Once};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kvm_bindings::kvm_regs;
+use kvm_bindings::{kvm_fpu, kvm_msr_entry, kvm_pit_config, kvm_regs, Msrs, KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY};
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 
+use crate::boot;
 use crate::diagnostic::ExitDiagnostic;
+use crate::irq::IrqLine;
 use crate::memory::GuestMemory;
 use crate::Error;
 
@@ -55,16 +65,21 @@ pub const GUEST_RAM_SLOT: u32 = 0;
 ///
 /// NFR-4 / CLAUDE.md rule 2: no blocking operation without a timeout that logs
 /// context and aborts. Both bounds below exist to convert "the VM hangs" into a
-/// diagnostic.
+/// diagnostic. `None` means unbounded, for an interactive guest.
 #[derive(Debug, Clone)]
 pub struct RunPolicy {
     /// Maximum number of VM exits to service before giving up.
     ///
     /// Bounds an exit storm — a guest spinning on an unhandled I/O port would
     /// otherwise exit, be serviced, and re-enter forever while making no progress.
-    pub max_exits: u64,
-    /// Wall-clock deadline for the whole loop, checked between exits.
-    pub deadline: Duration,
+    pub max_exits: Option<u64>,
+    /// Wall-clock deadline for the whole loop.
+    ///
+    /// Checked between exits, and also enforced by a watchdog thread that
+    /// interrupts `KVM_RUN` itself. The watchdog matters on [`Platform::Pc`]: an
+    /// idle Linux guest blocks inside `KVM_RUN` with no exits at all, so a check
+    /// that only runs between exits would never fire.
+    pub deadline: Option<Duration>,
 }
 
 impl Default for RunPolicy {
@@ -72,9 +87,16 @@ impl Default for RunPolicy {
         RunPolicy {
             // The M0 payload produces exactly two I/O exits and one HLT. A budget
             // of 64 is enormous by comparison and still terminates promptly.
-            max_exits: 64,
-            deadline: Duration::from_secs(5),
+            max_exits: Some(64),
+            deadline: Some(Duration::from_secs(5)),
         }
+    }
+}
+
+impl RunPolicy {
+    /// No limits: run until the guest stops itself. For an interactive guest.
+    pub fn unbounded() -> Self {
+        RunPolicy { max_exits: None, deadline: None }
     }
 }
 
@@ -88,11 +110,41 @@ pub struct PortWrite {
 /// Why the vCPU loop stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    /// The guest executed `HLT`. The expected, clean ending at M0.
+    /// The guest executed `HLT`. Only reachable on [`Platform::Bare`]; how M0 ends.
     Halted,
+    /// The guest asked to reset the machine, e.g. Linux's `reboot` with
+    /// `reboot=k`, which pulses the keyboard controller's reset line.
+    GuestReset,
 }
 
-/// What a run produced.
+/// What a handler wants the loop to do after an exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitAction {
+    Continue,
+    Stop(StopReason),
+}
+
+/// Device emulation behind the run loop: everything the guest reaches through
+/// I/O ports. MMIO is not routed yet; an MMIO exit is reported as unhandled.
+pub trait ExitHandler {
+    /// The guest executed `IN`. Fill `data` with what the port returns.
+    fn io_in(&mut self, port: u16, data: &mut [u8]) -> ExitAction;
+    /// The guest executed `OUT` of `data` to `port`.
+    fn io_out(&mut self, port: u16, data: &[u8]) -> ExitAction;
+}
+
+/// What a run produced, whatever the platform.
+#[derive(Debug, Clone, Copy)]
+pub struct RunStats {
+    /// Total exits serviced.
+    pub exit_count: u64,
+    /// How the loop terminated.
+    pub stop_reason: StopReason,
+    /// Wall-clock duration of the loop.
+    pub elapsed: Duration,
+}
+
+/// What an M0 run produced: [`RunStats`] plus every port write, in order.
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     /// Every `KVM_EXIT_IO` with direction OUT, in the order the guest issued them.
@@ -105,6 +157,63 @@ pub struct RunOutcome {
     pub elapsed: Duration,
 }
 
+/// M0's handler: no devices, just a record of every port write.
+#[derive(Default)]
+struct RecordingHandler {
+    port_writes: Vec<PortWrite>,
+}
+
+impl ExitHandler for RecordingHandler {
+    fn io_in(&mut self, _port: u16, data: &mut [u8]) -> ExitAction {
+        // No device exists, so return all ones - what reading an unbacked port
+        // returns on real hardware - rather than leaving the buffer untouched.
+        data.fill(0xff);
+        ExitAction::Continue
+    }
+
+    fn io_out(&mut self, port: u16, data: &[u8]) -> ExitAction {
+        self.port_writes.push(PortWrite { port, data: data.to_vec() });
+        ExitAction::Continue
+    }
+}
+
+/// Which machine to build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// A bare CPU and RAM, no interrupt controller. M0.
+    Bare,
+    /// A minimal PC: in-kernel PIC, IOAPIC, LAPIC and PIT; CPUID; FPU. M1 on.
+    Pc,
+}
+
+/// What to build.
+#[derive(Debug, Clone, Copy)]
+pub struct VmConfig {
+    pub ram_base: u64,
+    pub ram_size: usize,
+    pub platform: Platform,
+}
+
+// Local APIC register offsets and delivery modes. Intel SDM Vol. 3A §11.5.1,
+// "Local Vector Table": LVT LINT0 at 0x350, LINT1 at 0x360; delivery mode in
+// bits 10:8, where 0b111 = ExtINT and 0b100 = NMI.
+const APIC_LVT_LINT0: usize = 0x350;
+const APIC_LVT_LINT1: usize = 0x360;
+const APIC_DELIVERY_MODE_MASK: u32 = 0x700;
+const APIC_MODE_EXTINT: u32 = 0x7;
+const APIC_MODE_NMI: u32 = 0x4;
+
+/// Initial x87 control word after `FNINIT` (SDM Vol. 1 §8.1.5) and MXCSR at
+/// reset (SDM Vol. 1 §10.2.3). Firecracker sets the same values.
+const FPU_FCW_INIT: u16 = 0x37f;
+const MXCSR_INIT: u32 = 0x1f80;
+
+/// IA32_MISC_ENABLE, MSR 0x1a0, and its bit 0, Fast-Strings Enable.
+/// SDM Vol. 4, Table 2-2; Linux `arch/x86/include/asm/msr-index.h`
+/// (`MSR_IA32_MISC_ENABLE`, `MSR_IA32_MISC_ENABLE_FAST_STRING_BIT` = 0).
+const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
+const MSR_IA32_MISC_ENABLE_FAST_STRING: u64 = 1 << 0;
+
 /// A virtual machine: one VM fd, one vCPU, one guest RAM region.
 ///
 /// Field order matters. Rust drops fields in declaration order, and KVM must be
@@ -113,18 +222,22 @@ pub struct RunOutcome {
 pub struct Vm {
     vcpu: VcpuFd,
     vm_fd: VmFd,
-    #[allow(dead_code)] // held to keep the /dev/kvm fd open for the VM's lifetime
     kvm: Kvm,
     memory: GuestMemory,
+    platform: Platform,
     exit_count: u64,
 }
 
 impl Vm {
-    /// Open `/dev/kvm`, verify the API version, and create a VM with one vCPU and
-    /// one guest RAM region (FR-1.1, FR-1.2).
-    ///
-    /// `guest_ram_base` and `guest_ram_size` must both be page-aligned.
+    /// A [`Platform::Bare`] VM, as M0 uses. `guest_ram_base` and
+    /// `guest_ram_size` must both be page-aligned.
     pub fn new(guest_ram_base: u64, guest_ram_size: usize) -> Result<Self, Error> {
+        Vm::with_config(VmConfig { ram_base: guest_ram_base, ram_size: guest_ram_size, platform: Platform::Bare })
+    }
+
+    /// Open `/dev/kvm`, verify the API version, and create a VM with one vCPU and
+    /// one guest RAM region (FR-1.1, FR-1.2), on the requested platform.
+    pub fn with_config(config: VmConfig) -> Result<Self, Error> {
         // FR-1.1: open /dev/kvm. Opened O_RDWR|O_CLOEXEC by kvm-ioctls.
         let kvm = Kvm::new().map_err(Error::OpenKvm)?;
 
@@ -157,20 +270,86 @@ impl Vm {
                 .map_err(Error::SetIdentityMapAddress)?;
         }
 
+        if config.platform == Platform::Pc {
+            // FR-1.3. The in-kernel PIC, IOAPIC and LAPIC. KVM refuses this once a
+            // vCPU exists (api.rst §4.24 KVM_CREATE_IRQCHIP), so it comes first.
+            vm_fd.create_irq_chip().map_err(Error::CreateIrqchip)?;
+            // FR-1.3. The in-kernel 8254 PIT, wired to IRQ 0; it needs the irqchip.
+            // KVM_PIT_SPEAKER_DUMMY makes KVM also answer port 0x61 (PC speaker
+            // gate), which Linux reads while calibrating the TSC against the PIT
+            // (api.rst §4.66 KVM_CREATE_PIT2).
+            let pit = kvm_pit_config { flags: KVM_PIT_SPEAKER_DUMMY, ..Default::default() };
+            vm_fd.create_pit2(pit).map_err(Error::CreatePit)?;
+        }
+
         // FR-1.2: allocate guest RAM and register it as a memory slot.
-        let mut memory = GuestMemory::new(guest_ram_base, guest_ram_size)?;
+        let mut memory = GuestMemory::new(config.ram_base, config.ram_size)?;
         memory.register(&vm_fd, GUEST_RAM_SLOT)?;
 
         // C1: exactly one vCPU, id 0.
         let vcpu = vm_fd.create_vcpu(0).map_err(Error::CreateVcpu)?;
 
-        Ok(Vm {
-            vcpu,
-            vm_fd,
-            kvm,
-            memory,
-            exit_count: 0,
-        })
+        let vm = Vm { vcpu, vm_fd, kvm, memory, platform: config.platform, exit_count: 0 };
+        if config.platform == Platform::Pc {
+            vm.setup_pc_vcpu()?;
+        }
+        Ok(vm)
+    }
+
+    /// Per-vCPU state a PC guest needs: CPUID, LAPIC wiring, FPU.
+    fn setup_pc_vcpu(&self) -> Result<(), Error> {
+        // FR-1.4: offer the guest the CPU features KVM can virtualize. Linux
+        // refuses to boot in long mode without the features CPUID advertises
+        // (LM, PAE, ...), and without a CPUID set at all KVM reports none.
+        let mut cpuid = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES).map_err(Error::Cpuid)?;
+        for entry in cpuid.as_mut_slice() {
+            match entry.function {
+                // Leaf 1, EBX bits 31:24: initial APIC ID. C1: the only vCPU is 0.
+                // (SDM Vol. 2A, CPUID, Table 3-8.)
+                0x1 => entry.ebx &= 0x00ff_ffff,
+                // Leaves 0xB and 0x1F, EDX: x2APIC ID of this logical processor.
+                0xb | 0x1f => entry.edx = 0,
+                _ => {}
+            }
+        }
+        self.vcpu.set_cpuid2(&cpuid).map_err(Error::Cpuid)?;
+
+        // Put the local APIC in "virtual wire" mode, as PC firmware does: LINT0
+        // passes interrupts from the 8259 PIC straight through (ExtINT), LINT1
+        // delivers NMI. Without this, PIC interrupts - the timer above all -
+        // never reach the CPU. Same as Firecracker's `set_lint`.
+        let mut lapic = self.vcpu.get_lapic().map_err(Error::Lapic)?;
+        for (offset, mode) in [(APIC_LVT_LINT0, APIC_MODE_EXTINT), (APIC_LVT_LINT1, APIC_MODE_NMI)] {
+            let bytes: Vec<u8> = lapic.regs[offset..offset + 4].iter().map(|&b| b as u8).collect();
+            let reg = u32::from_le_bytes(bytes.try_into().unwrap());
+            let reg = (reg & !APIC_DELIVERY_MODE_MASK) | (mode << 8);
+            for (dst, src) in lapic.regs[offset..offset + 4].iter_mut().zip(reg.to_le_bytes()) {
+                *dst = src as std::os::raw::c_char;
+            }
+        }
+        self.vcpu.set_lapic(&lapic).map_err(Error::Lapic)?;
+
+        let fpu = kvm_fpu { fcw: FPU_FCW_INIT, mxcsr: MXCSR_INIT, ..Default::default() };
+        self.vcpu.set_fpu(&fpu).map_err(Error::SetFpu)?;
+
+        // IA32_MISC_ENABLE.FastStrings, as PC firmware sets it (Firecracker sets
+        // it too, in its boot MSR list). This is not optional for us: with the bit
+        // clear, Linux logs "Disabled fast string operations" and clears ERMS,
+        // but CPUID still passes the host's FSRM through. 5.10's __memmove then
+        // has its "fewer than 32 bytes" check patched out (because of FSRM) but
+        // not its `rep movsb` path patched in (that needs ERMS), so a short copy
+        // underflows its length and copies through memory until it erases the
+        // page tables. Found on M1 with a hardware write watchpoint on the
+        // direct-map PDPT entry; the writer was memmove under printk.
+        let misc_enable = [kvm_msr_entry { index: MSR_IA32_MISC_ENABLE, data: MSR_IA32_MISC_ENABLE_FAST_STRING, ..Default::default() }];
+        let msrs = Msrs::from_entries(&misc_enable).map_err(|_| Error::SetMsrs(None))?;
+        let written = self.vcpu.set_msrs(&msrs).map_err(|e| Error::SetMsrs(Some(e)))?;
+        if written != misc_enable.len() {
+            // KVM_SET_MSRS stops at the first MSR it rejects and returns how many
+            // it accepted, rather than failing.
+            return Err(Error::SetMsrs(None));
+        }
+        Ok(())
     }
 
     /// Guest RAM, for loading code and inspecting results.
@@ -186,6 +365,12 @@ impl Vm {
     /// The VM fd, for device setup in later milestones.
     pub fn vm_fd(&self) -> &VmFd {
         &self.vm_fd
+    }
+
+    /// An interrupt line into the guest on `gsi`, triggerable from any thread.
+    /// Needs [`Platform::Pc`]'s in-kernel irqchip.
+    pub fn irq_line(&self, gsi: u32) -> Result<IrqLine, Error> {
+        IrqLine::new(&self.vm_fd, gsi)
     }
 
     /// Copy `code` into guest physical address `guest_addr`.
@@ -244,51 +429,104 @@ impl Vm {
         Ok(())
     }
 
-    /// Run the vCPU until it halts, dispatching on exit reason (FR-1.5).
-    ///
-    /// Returns an error carrying the C5 diagnostic on any exit this milestone does
-    /// not handle, on exceeding the exit budget, or on exceeding the deadline
-    /// (FR-1.6, C5, NFR-4).
+    /// Load a Linux `vmlinux`, optional initramfs and command line, and point
+    /// the vCPU at the kernel's 64-bit entry (SRS FR-2). See [`crate::boot`].
+    pub fn setup_linux_boot(
+        &mut self,
+        kernel: &[u8],
+        initrd: Option<&[u8]>,
+        cmdline: &str,
+    ) -> Result<boot::LoadedKernel, Error> {
+        let mem = &mut self.memory;
+        let kernel_info = boot::load_elf(mem, kernel)?;
+        let placement = match initrd {
+            Some(image) => Some(boot::load_initrd(mem, image, kernel_info.end)?),
+            None => None,
+        };
+        boot::write_cmdline(mem, cmdline)?;
+        boot::write_boot_params(mem, cmdline.len(), placement)?;
+        boot::write_page_tables(mem)?;
+        boot::write_gdt_idt(mem)?;
+
+        let mut sregs = self.vcpu.get_sregs().map_err(Error::GetSregs)?;
+        boot::long_mode_sregs(&mut sregs);
+        self.vcpu.set_sregs(&sregs).map_err(Error::SetSregs)?;
+        self.vcpu.set_regs(&boot::boot_regs(kernel_info.entry)).map_err(Error::SetRegs)?;
+        Ok(kernel_info)
+    }
+
+    /// Run M0's payload: no devices, every port write recorded.
     pub fn run(&mut self, policy: &RunPolicy) -> Result<RunOutcome, Error> {
+        let mut recorder = RecordingHandler::default();
+        let stats = self.run_with(policy, &mut recorder)?;
+        Ok(RunOutcome {
+            port_writes: recorder.port_writes,
+            exit_count: stats.exit_count,
+            stop_reason: stats.stop_reason,
+            elapsed: stats.elapsed,
+        })
+    }
+
+    /// Run the vCPU, dispatching exits to `handler`, until the guest stops or a
+    /// bound in `policy` is hit (FR-1.5).
+    ///
+    /// Returns an error carrying the C5 diagnostic on any exit this VMM does not
+    /// handle, on exceeding the exit budget, or on exceeding the deadline
+    /// (FR-1.6, C5, NFR-4).
+    pub fn run_with<H: ExitHandler>(
+        &mut self,
+        policy: &RunPolicy,
+        handler: &mut H,
+    ) -> Result<RunStats, Error> {
         let started = Instant::now();
-        let mut port_writes = Vec::new();
+        // Interrupts KVM_RUN at the deadline. Dropped - and so stopped and
+        // joined - on every return path below, before this thread can exit.
+        let _watchdog = match policy.deadline {
+            Some(d) => Some(Watchdog::start(started + d)?),
+            None => None,
+        };
 
         loop {
             // Deadline check happens before each KVM_RUN, so a guest that keeps
             // exiting quickly cannot spin here past the deadline.
-            if started.elapsed() > policy.deadline {
-                let diag = ExitDiagnostic::capture(
-                    &self.vcpu,
-                    "wall-clock deadline exceeded",
-                    self.exit_count,
-                );
-                return Err(Error::Timeout {
-                    elapsed_ms: started.elapsed().as_millis(),
-                    diagnostic: Box::new(diag),
-                });
+            if let Some(deadline) = policy.deadline {
+                if started.elapsed() > deadline {
+                    let diag = ExitDiagnostic::capture(
+                        &self.vcpu,
+                        &self.memory,
+                        "wall-clock deadline exceeded",
+                        self.exit_count,
+                    );
+                    return Err(Error::Timeout {
+                        elapsed_ms: started.elapsed().as_millis(),
+                        diagnostic: Box::new(diag),
+                    });
+                }
             }
 
-            if self.exit_count >= policy.max_exits {
-                let diag =
-                    ExitDiagnostic::capture(&self.vcpu, "exit budget exhausted", self.exit_count);
-                return Err(Error::ExitBudgetExhausted {
-                    budget: policy.max_exits,
-                    diagnostic: Box::new(diag),
-                });
+            if let Some(budget) = policy.max_exits {
+                if self.exit_count >= budget {
+                    let diag =
+                        ExitDiagnostic::capture(&self.vcpu, &self.memory, "exit budget exhausted", self.exit_count);
+                    return Err(Error::ExitBudgetExhausted {
+                        budget,
+                        diagnostic: Box::new(diag),
+                    });
+                }
             }
 
             let exit = match self.vcpu.run() {
                 Ok(exit) => exit,
                 // EINTR means a signal interrupted KVM_RUN before the guest made an
-                // architectural exit. It is not an error: re-enter the guest. The
-                // exit budget and deadline above keep this from looping forever.
+                // architectural exit - the watchdog's kick, or any other signal. It
+                // is not an error: go round, so the checks above can act.
                 Err(e) if e.errno() == libc::EINTR => {
                     self.exit_count += 1;
                     continue;
                 }
                 Err(e) => {
                     let diag =
-                        ExitDiagnostic::capture(&self.vcpu, "KVM_RUN returned an error", self.exit_count);
+                        ExitDiagnostic::capture(&self.vcpu, &self.memory, "KVM_RUN returned an error", self.exit_count);
                     return Err(Error::KvmRun {
                         source: e,
                         diagnostic: Box::new(diag),
@@ -298,45 +536,126 @@ impl Vm {
 
             self.exit_count += 1;
 
-            match exit {
-                // KVM_EXIT_IO, direction KVM_EXIT_IO_OUT: the guest executed OUT.
-                // At M0 nothing emulates the device; recording the write is the
-                // whole point of the milestone. The 8250 UART behind port 0x3F8
-                // arrives at M1 (FR-3.1).
-                VcpuExit::IoOut(port, data) => {
-                    port_writes.push(PortWrite {
-                        port,
-                        data: data.to_vec(),
-                    });
-                }
+            let action = match exit {
+                // KVM_EXIT_IO, both directions: a device behind an I/O port.
+                VcpuExit::IoOut(port, data) => handler.io_out(port, data),
+                VcpuExit::IoIn(port, data) => handler.io_in(port, data),
 
-                // KVM_EXIT_IO, direction IN. No device exists yet, so return all
-                // ones — the convention for reading an unbacked port on real
-                // hardware — rather than leaving the buffer untouched.
-                VcpuExit::IoIn(_port, data) => {
-                    data.fill(0xff);
-                }
+                // KVM_EXIT_HLT: the guest executed HLT. Only seen on Platform::Bare;
+                // with an in-kernel LAPIC, KVM handles HLT itself.
+                VcpuExit::Hlt => ExitAction::Stop(StopReason::Halted),
 
-                // KVM_EXIT_HLT: the guest executed HLT. The expected clean end.
-                VcpuExit::Hlt => {
-                    return Ok(RunOutcome {
-                        port_writes,
-                        exit_count: self.exit_count,
-                        stop_reason: StopReason::Halted,
-                        elapsed: started.elapsed(),
-                    });
-                }
+                // KVM_EXIT_INTR: same meaning as EINTR above.
+                VcpuExit::Intr => ExitAction::Continue,
 
-                // Everything else is unhandled at M0. FR-1.6 / C5: dump state and
-                // fail. Notably KVM_EXIT_SHUTDOWN is how a triple fault surfaces,
-                // and KVM_EXIT_FAIL_ENTRY means the guest state we installed was
-                // rejected before a single instruction ran.
+                // Everything else is unhandled. FR-1.6 / C5: dump state and fail.
+                // KVM_EXIT_SHUTDOWN is how a triple fault surfaces; FAIL_ENTRY means
+                // the guest state we installed was rejected before it ran.
                 other => {
                     let reason = describe_exit(&other);
-                    let diag = ExitDiagnostic::capture(&self.vcpu, reason, self.exit_count);
+                    let diag = ExitDiagnostic::capture(&self.vcpu, &self.memory, reason, self.exit_count);
                     return Err(Error::UnhandledExit(Box::new(diag)));
                 }
+            };
+
+            if let ExitAction::Stop(stop_reason) = action {
+                return Ok(RunStats { exit_count: self.exit_count, stop_reason, elapsed: started.elapsed() });
             }
+        }
+    }
+
+    /// The platform this VM was built as.
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+}
+
+// --------------------------------------------------------------- watchdog ----
+
+/// Real-time signal used to interrupt `KVM_RUN`. Delivering any signal to the
+/// vCPU thread makes the ioctl return `EINTR` (api.rst §4.10 KVM_RUN).
+fn kick_signal() -> libc::c_int {
+    libc::SIGRTMIN()
+}
+
+extern "C" fn on_kick(_signal: libc::c_int) {
+    // Intentionally empty: the signal's only job is to interrupt KVM_RUN.
+}
+
+/// Install the kick handler, once per process.
+fn install_kick_handler() -> Result<(), Error> {
+    static INSTALL: Once = Once::new();
+    // 0 = installed; otherwise the errno sigaction failed with, captured at the
+    // moment of failure (reading errno later could report something else).
+    static FAILED_ERRNO: AtomicI32 = AtomicI32::new(0);
+    INSTALL.call_once(|| {
+        // SAFETY: a zeroed sigaction is a valid starting value. The handler is a
+        // plain `extern "C" fn` that touches nothing. sa_flags is 0: no
+        // SA_RESTART, so KVM_RUN is not transparently restarted and returns EINTR.
+        let ret = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_kick as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = 0;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(kick_signal(), &action, std::ptr::null_mut())
+        };
+        if ret != 0 {
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+            FAILED_ERRNO.store(errno, Ordering::Release);
+        }
+    });
+    match FAILED_ERRNO.load(Ordering::Acquire) {
+        0 => Ok(()),
+        errno => Err(Error::SignalSetup(io::Error::from_raw_os_error(errno))),
+    }
+}
+
+/// A thread that interrupts the vCPU thread's `KVM_RUN` once a deadline passes.
+///
+/// After the deadline it keeps re-sending the signal every 20 ms until stopped.
+/// A single signal could arrive just before the vCPU thread re-enters
+/// `KVM_RUN` and be absorbed by the handler without interrupting anything;
+/// repeating it closes that race without needing `KVM_CAP_IMMEDIATE_EXIT`.
+struct Watchdog {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn start(deadline: Instant) -> Result<Watchdog, Error> {
+        install_kick_handler()?;
+        // SAFETY: pthread_self has no preconditions.
+        let vcpu_thread = unsafe { libc::pthread_self() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("vcpu-watchdog".to_string())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        // SAFETY: `vcpu_thread` is still alive: the Watchdog is
+                        // owned by a stack frame on that thread, and its Drop
+                        // stops and joins this thread before that frame returns.
+                        unsafe { libc::pthread_kill(vcpu_thread, kick_signal()) };
+                        thread::sleep(Duration::from_millis(20));
+                    } else {
+                        thread::sleep((deadline - now).min(Duration::from_millis(20)));
+                    }
+                }
+            })
+            .map_err(Error::SignalSetup)?;
+
+        Ok(Watchdog { stop, handle: Some(handle) })
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }

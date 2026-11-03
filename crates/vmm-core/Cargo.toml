@@ -10,7 +10,13 @@ license.workspace = true
 kvm-ioctls.workspace = true
 kvm-bindings.workspace = true
 libc.workspace = true
+# Workspace-internal: the device models (no external dependency added).
+devices = { path = "../devices" }
 
 [[bin]]
 name = "tinyvmm-m0"
 path = "src/bin/m0.rs"
+
+[[bin]]
+name = "tinyvmm"
+path = "src/bin/tinyvmm.rs"

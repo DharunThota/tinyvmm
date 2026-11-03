@@ -164,8 +164,8 @@ fn unhandled_exit_produces_a_c5_diagnostic() {
                 vm.load_code(m0::GUEST_CODE_ADDRESS, &FAULTING_PAYLOAD)?;
                 vm.setup_real_mode(m0::GUEST_CODE_ADDRESS)?;
                 vm.run(&RunPolicy {
-                    max_exits: 16,
-                    deadline: Duration::from_secs(5),
+                    max_exits: Some(16),
+                    deadline: Some(Duration::from_secs(5)),
                 })
             })();
             let _ = tx.send(result);
