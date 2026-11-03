@@ -1,8 +1,9 @@
 # Project status
 
-**Current milestone: M1 — acceptance test passes on branch `m1-linux-boot`;
+**Current milestone: M3 — acceptance test passes on branch `m3-snapshot`;
 awaiting verification before merge.**
-**Next milestone: M3** (eager snapshot / restore / CoW clone).
+**Next milestone: M6** (in-guest fork safety: generation-ID MMIO device, guest
+agent, shim inside N clones).
 
 **Scope:** SRS v1.1 (30 Oct 2026). Build order M0 → M6L → M1 → M3 → M6 → M7.
 M2, M4 and M5 are future work. **Target: complete by 15 Nov 2026; hard deadline 30 Nov 2026.**
@@ -21,7 +22,79 @@ any system update and confirm this still matches:
 
 ---
 
-## M1 — Linux boot ✅ (pending merge)
+## M3 — Snapshot / restore / clone ✅ (pending merge)
+
+**Acceptance criterion:** a VM snapshotted mid-session resumes intact; N clones
+run concurrently. Met on 3 Nov.
+
+Run it: `./scripts/clone-fleet.sh N` (add `--fresh` to rebuild the base snapshot).
+
+Design decisions (agreed 3 Nov):
+
+- **Crate split.** `crates/snapshot` is the file format only (no KVM, no
+  `unsafe`, unit-tested). `vmm-core` captures and restores KVM state and maps
+  RAM, and now depends on `snapshot`. `devices` saves and loads UART state.
+- **Format v1:** one file. A header page (magic `TVMMSNAP`, version, RAM
+  offset and size, section table, CRC-32 over the metadata), then guest RAM as
+  a raw page-aligned image. Zero pages are holes, so a 256 MiB guest takes
+  ~35 MB on disk. KVM structs are stored as raw uapi bytes, with sizes asserted
+  at compile time against `sizeof` measured on this host. Layout documented in
+  `crates/snapshot/src/lib.rs`.
+- **Trigger:** `tinyvmm --snapshot PATH [--snapshot-on MARKER]`. When the guest
+  prints the marker (the initramfs `snapshot-now` helper does), the VMM
+  completes the pending exit (`immediate_exit`), saves, and exits.
+  `tinyvmm --restore PATH` resumes.
+
+Delivered (branch `m3-snapshot`):
+
+- `crates/snapshot`: format v1, 10 tests, including detection of every single
+  flipped metadata bit.
+- `crates/devices`: `SerialState` with a versioned encoding (3 more tests).
+- `crates/vmm-core/src/vmstate.rs`: capture REGS, SREGS, XSAVE, XCRS, all 90
+  saveable MSRs, LAPIC, events, CPUID, MP state, debug regs, PIC×2, IOAPIC,
+  PIT2, clock. Restore in FR-4.5 order into a VM whose RAM is the snapshot
+  mapped `MAP_PRIVATE` (`GuestMemory::from_file_private`).
+- `scripts/clone-fleet.sh N`: the demo. It waits on output, never on sleeps.
+- `crates/vmm-core/tests/m3_snapshot_clone.rs`: 2 tests on one shared
+  snapshot. The M1 test now uses the shared harness in `tests/common/`.
+
+Measured on this host (indicative only; E4 will produce the real CSVs):
+
+| | |
+|---|---|
+| Restore (metadata + KVM state, RAM mapped lazily by the kernel) | 2–7 ms |
+| Snapshot capture / write, 256 MiB guest | < 0.1 ms / 50–120 ms |
+| 8 clones: total RSS vs total PSS | 165 MiB vs 22.7 MiB |
+
+### What the M3 test pins down, and how it was checked
+
+A guest builds up a shell variable, a tmpfs file, and a background loop
+ticking every 0.1 s, then snapshots itself. A restore must see all three, the
+loop still advancing, and the guest clock keeping pace with the host clock.
+Four clones must all be at their prompt at once, each read back only its own
+write, and leave the snapshot file's SHA-256 unchanged.
+
+Mutation checks, each re-run against the real guest:
+
+| Broken on purpose | Caught? |
+|---|---|
+| RAM mapped `MAP_SHARED` | yes (clones collide; snapshot corrupted) |
+| PIT state not restored | yes (guest stalls; VMM deadline + C5 diagnostic) |
+| irqchip state not restored | yes (same) |
+| TSC MSR not restored | yes, by the host-clock check (guest stalled ~4 s while its TSC caught up) |
+| TSC-deadline MSR not re-written after the LAPIC | **no**: this guest never uses the LAPIC timer |
+| KVM clock restored with `REALTIME` flags | **no**: this guest's clocksource is `tsc`, not kvm-clock |
+
+Both "no" rows are defensive code that follows KVM's documented rules but
+can't be exercised by this guest. With no MP table, it leaves the LAPIC timer
+masked and ticks on the PIT through the PIC. The code comments say so.
+
+Flakiness: the M3 test passed 6 of 6 runs; the measured clock lag after
+restore was within ±0.012 s, against a tolerance of 2 s.
+
+---
+
+## M1 — Linux boot ✅
 
 **Acceptance criterion:** kernel messages on stdout via the 8250 UART; shell
 prompt from the initramfs over serial. Met on 3 Nov, checkpoint A and B both

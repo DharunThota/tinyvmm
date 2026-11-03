@@ -363,11 +363,16 @@ impl Vm {
             vm.vm_fd.set_irqchip(chip).map_err(state_err("KVM_SET_IRQCHIP"))?;
         }
         vm.vm_fd.set_pit2(&pit).map_err(state_err("KVM_SET_PIT2"))?;
-        // Restore the clock value only. Of the flags KVM_GET_CLOCK reports,
-        // KVM_CLOCK_REALTIME and KVM_CLOCK_HOST_TSC would ask KVM_SET_CLOCK to
-        // advance the clock by the wall time since the snapshot (api.rst
-        // §4.111). A clone should resume exactly where the snapshot stopped,
-        // consistent with the restored TSC below, however long the file sat.
+        // Restore the clock value only. Of the flags KVM_GET_CLOCK reports
+        // (0xe on the M3 host), KVM_CLOCK_REALTIME and KVM_CLOCK_HOST_TSC would
+        // ask KVM_SET_CLOCK to advance the clock by the wall time since the
+        // snapshot (api.rst, KVM_SET_CLOCK). A clone should resume exactly
+        // where the snapshot stopped, consistent with the restored TSC below,
+        // however long the file sat.
+        //
+        // Not exercised by the pinned guest: its clocksource is `tsc`, not
+        // kvm-clock, so its time follows the restored TSC MSR (which the M3
+        // test does check, against the host clock).
         clock.flags = 0;
         vm.vm_fd.set_clock(&clock).map_err(state_err("KVM_SET_CLOCK"))?;
 
@@ -390,6 +395,11 @@ impl Vm {
         // TSC-deadline mode (SDM Vol. 3A §11.5.4.1; KVM drops the write in
         // kvm_set_lapic_tscdeadline_msr). Written again now that the LAPIC is
         // restored, or a guest using that timer would never get its next tick.
+        //
+        // Not exercised by the pinned guest: with no MP table it leaves the
+        // LAPIC timer masked and ticks on the PIT through the PIC (LVTT read
+        // back from a snapshot as 0x10000). Removing this write changes no
+        // test result; it is kept because the rule it follows is KVM's.
         let deadline: Vec<kvm_msr_entry> = msrs.iter().copied().filter(|m| m.index == MSR_IA32_TSC_DEADLINE).collect();
         vm.set_msrs_all(&deadline)?;
         vm.vcpu.set_debug_regs(&debugregs).map_err(state_err("KVM_SET_DEBUGREGS"))?;

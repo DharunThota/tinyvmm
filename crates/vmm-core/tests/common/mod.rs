@@ -1,0 +1,189 @@
+//! Shared harness for the tests that drive the real `tinyvmm` binary with the
+//! pinned Linux guest (M1, M3).
+//!
+//! CLAUDE.md rule 2: every guest runs under two deadlines. tinyvmm's own
+//! `--timeout` ends in the C5 diagnostic; the harness's `TEST_TIMEOUT` kills
+//! the process if even that fails. A waiting call panics with the console
+//! captured so far, so a stuck guest is a readable failure, never a hang.
+
+#![allow(dead_code)] // each test binary uses a different subset
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// tinyvmm's own deadline. Generous: a boot to the prompt takes ~0.2 s of
+/// guest time and a restore ~3 ms.
+pub const VMM_TIMEOUT_SECS: u64 = 20;
+/// The harness's deadline per guest, which outlasts the VMM's.
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What /init prints and the prompt it sets (guest/initramfs/init).
+pub const INIT_MARKER: &str = "tinyvmm-init: userspace reached, kernel 5.10.245";
+pub const PROMPT: &str = "tinyvmm:/# ";
+
+pub fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The pinned kernel and a freshly built initramfs.
+pub fn guest_artifacts() -> (PathBuf, PathBuf) {
+    let root = repo_root();
+    let kernel = root.join("guest/cache/vmlinux");
+    assert!(
+        kernel.exists(),
+        "{} is missing: run ./scripts/fetch-guest.sh (downloads the pinned kernel and BusyBox)",
+        kernel.display()
+    );
+    // make is idempotent, so concurrent test binaries at worst rebuild the
+    // same bytes; the M1 and M3 tests are separate binaries run one at a time.
+    let make = Command::new("make")
+        .args(["-s", "-C"])
+        .arg(root.join("guest"))
+        .arg("initramfs")
+        .status()
+        .expect("cannot run make");
+    assert!(make.success(), "make -C guest initramfs failed");
+    (kernel, root.join("guest/build/initramfs.cpio"))
+}
+
+/// One running `tinyvmm` with its console captured.
+pub struct Guest {
+    pub name: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    seen: Vec<u8>,
+    /// Console offset after the last successful wait.
+    cursor: usize,
+    stderr: Option<JoinHandle<String>>,
+    started: Instant,
+}
+
+impl Guest {
+    /// Start `tinyvmm` with `args`, plus `--timeout`.
+    pub fn spawn(name: &str, args: &[&std::ffi::OsStr]) -> Guest {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyvmm"))
+            .args(args)
+            .args(["--timeout", &VMM_TIMEOUT_SECS.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cannot start tinyvmm");
+
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut stderr = child.stderr.take().unwrap();
+        let stderr = thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            s
+        });
+        let stdin = child.stdin.take();
+        Guest {
+            name: name.to_string(),
+            child,
+            stdin,
+            rx,
+            seen: Vec::new(),
+            cursor: 0,
+            stderr: Some(stderr),
+            started: Instant::now(),
+        }
+    }
+
+    /// Host time since this guest's process was started.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub fn console(&self) -> String {
+        String::from_utf8_lossy(&self.seen).into_owned()
+    }
+
+    /// Block until `needle` appears after the previous match; return the
+    /// console text between the previous match and the end of this one.
+    pub fn wait_for(&mut self, needle: &str) -> String {
+        loop {
+            if let Some(pos) = find(&self.seen[self.cursor..], needle.as_bytes()) {
+                let end = self.cursor + pos + needle.len();
+                let between = String::from_utf8_lossy(&self.seen[self.cursor..end]).into_owned();
+                self.cursor = end;
+                return between;
+            }
+            let left = TEST_TIMEOUT.saturating_sub(self.started.elapsed());
+            match self.rx.recv_timeout(left) {
+                Ok(chunk) => self.seen.extend_from_slice(&chunk),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.child.kill();
+                    panic!(
+                        "[{}] timed out after {TEST_TIMEOUT:?} waiting for {needle:?}; console:\n{}",
+                        self.name,
+                        self.console()
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let status = self.child.wait();
+                    let stderr = self.stderr.take().map(|h| h.join().unwrap()).unwrap_or_default();
+                    panic!(
+                        "[{}] tinyvmm exited ({status:?}) before {needle:?} appeared; stderr:\n{stderr}\nconsole:\n{}",
+                        self.name,
+                        self.console()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Type `line` into the guest console.
+    pub fn send(&mut self, line: &str) {
+        self.stdin.as_mut().expect("stdin open").write_all(line.as_bytes()).unwrap();
+    }
+
+    /// Wait for the process to exit. Returns its status and stderr; the
+    /// console stays available through [`Guest::console`].
+    pub fn wait_exit(&mut self) -> (ExitStatus, String) {
+        drop(self.stdin.take());
+        let deadline = self.started + TEST_TIMEOUT;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                panic!("[{}] tinyvmm did not exit in time; console:\n{}", self.name, self.console());
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        // Drain whatever console output is still in flight.
+        while let Ok(chunk) = self.rx.recv_timeout(Duration::from_millis(200)) {
+            self.seen.extend_from_slice(&chunk);
+        }
+        let stderr = self.stderr.take().map(|h| h.join().unwrap()).unwrap_or_default();
+        (status, stderr)
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        // A failed assertion must not leave a VM running behind the test.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
