@@ -1,8 +1,8 @@
 # Project status
 
-**Current milestone: M0 — complete.**
-**Next milestone: M6L** (fork-safety demo, userspace only — SRS §5 schedules it
-before M1 deliberately, to bank the headline security result early).
+**Current milestone: M6L — complete.**
+**Next milestone: M1** (Linux boot: kernel messages over the 8250 UART, then a
+shell prompt from the initramfs).
 
 **Scope:** SRS v1.1 (30 Oct 2026). Build order M0 → M6L → M1 → M3 → M6 → M7.
 M2, M4 and M5 are future work. **Target: complete by 15 Nov 2026; hard deadline 30 Nov 2026.**
@@ -18,6 +18,55 @@ any system update and confirm this still matches:
 | `vm.unprivileged_userfaultfd` | `1` |
 | rustc / cargo | 1.98.0 |
 | KVM API version | 12 |
+
+---
+
+## M6L — Fork-safety demo, userspace only ✅
+
+**Acceptance criterion:** forked processes print identical entropy; the shim
+makes them distinct. Met.
+
+Delivered (branch `m6l-fork-demo`):
+
+- `guest/include/genid.h`: the generation record layout (magic, generation,
+  UUID), which is the contract the M6 MMIO device will serve.
+- `guest/shim/genid_shim.c`: `LD_PRELOAD` shim interposing `random`/`rand`/
+  `srandom`/`srand`. It reseeds when the generation moves (FR-6.5) and never
+  consults the PID, since a VM clone doesn't change one.
+- `guest/demo/forkdemo.c`: the demonstrator (FR-6.6, host form). Harness and
+  workload are kept separate; the harness stands in for the VMM, giving each
+  forked child its own generation record on a fixed fd. `--no-device` is the
+  negative control.
+- `scripts/forksafety.sh N`: the demo command, which exits 0 only if all three
+  expectations hold.
+- `crates/genid/tests/m6l_fork_safety.rs`: 5 tests, each subprocess under a
+  wall-clock timeout, with guest components built once per run.
+
+What the tests pin down:
+
+1. Clones are genuinely separate processes.
+2. Without the shim, bytes, UUID and nonce are identical across clones.
+3. With the shim, all of them are distinct.
+4. With the shim but no generation record, they stay identical. So the fix
+   comes from the generation signal and nothing else.
+5. A secret derived before the fork stays identical even with the shim. This
+   is SRS gap 2, asserted so nothing can quietly claim otherwise later.
+
+Mutation-tested: reseeding from the PID, never reseeding, and handing every
+clone the same UUID are each caught by exactly one test. All runs passed 8 of
+8 from a clean tree.
+
+Known simplification: `srandom()` takes a 32-bit seed, so the shim folds the
+128-bit UUID down to 32 bits. That is enough for clones to diverge, which is
+what M6L measures; a production shim would replace the full generator state.
+
+### Verification
+
+```
+$ ./scripts/forksafety.sh 4     # PASS: 1/4 distinct without shim, 4/4 with, 1/4 with no record
+$ cargo test --workspace        # 20 passed (15 M0 + 5 M6L), 0 failed
+$ cargo clippy --workspace --all-targets -- -D warnings   # clean
+```
 
 ---
 
