@@ -256,6 +256,121 @@ impl<W: Write> Serial<W> {
     }
 }
 
+/// The guest-visible state of a [`Serial`], for snapshots (SRS FR-4.3).
+///
+/// Everything except the output sink and the interrupt callback, which belong
+/// to the process running the VM, not to the VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SerialState {
+    pub ier: u8,
+    pub lcr: u8,
+    pub mcr: u8,
+    pub scr: u8,
+    pub dll: u8,
+    pub dlm: u8,
+    pub fifo_enabled: bool,
+    pub thre_pending: bool,
+    /// Received bytes the guest has not read yet, oldest first.
+    pub rx: Vec<u8>,
+}
+
+/// Version of the [`SerialState::to_bytes`] encoding.
+const STATE_VERSION: u8 = 1;
+const STATE_FIXED_LEN: usize = 9;
+const FLAG_FIFO_ENABLED: u8 = 0x01;
+const FLAG_THRE_PENDING: u8 = 0x02;
+
+impl SerialState {
+    /// Encoding: version, IER, LCR, MCR, SCR, DLL, DLM, flags, RX length,
+    /// then the RX bytes. One byte each.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let flags = if self.fifo_enabled { FLAG_FIFO_ENABLED } else { 0 }
+            | if self.thre_pending { FLAG_THRE_PENDING } else { 0 };
+        let mut out = vec![
+            STATE_VERSION,
+            self.ier,
+            self.lcr,
+            self.mcr,
+            self.scr,
+            self.dll,
+            self.dlm,
+            flags,
+            self.rx.len() as u8,
+        ];
+        out.extend_from_slice(&self.rx);
+        out
+    }
+
+    /// Decode [`SerialState::to_bytes`] output, refusing anything a 16550A in
+    /// this model could not be in. The error says what was wrong.
+    pub fn from_bytes(b: &[u8]) -> Result<SerialState, String> {
+        if b.len() < STATE_FIXED_LEN {
+            return Err(format!("UART state is {} bytes, shorter than {STATE_FIXED_LEN}", b.len()));
+        }
+        if b[0] != STATE_VERSION {
+            return Err(format!("UART state version {}, expected {STATE_VERSION}", b[0]));
+        }
+        let rx_len = b[8] as usize;
+        if rx_len > RX_CAPACITY || b.len() != STATE_FIXED_LEN + rx_len {
+            return Err(format!("UART state claims {rx_len} queued bytes in {} bytes", b.len()));
+        }
+        let (ier, mcr, flags) = (b[1], b[3], b[7]);
+        if ier & !IER_MASK != 0 || mcr & !MCR_MASK != 0 || flags & !(FLAG_FIFO_ENABLED | FLAG_THRE_PENDING) != 0 {
+            return Err("UART state has reserved bits set".into());
+        }
+        Ok(SerialState {
+            ier,
+            lcr: b[2],
+            mcr,
+            scr: b[4],
+            dll: b[5],
+            dlm: b[6],
+            fifo_enabled: flags & FLAG_FIFO_ENABLED != 0,
+            thre_pending: flags & FLAG_THRE_PENDING != 0,
+            rx: b[STATE_FIXED_LEN..].to_vec(),
+        })
+    }
+}
+
+impl<W: Write> Serial<W> {
+    /// Capture the guest-visible state.
+    pub fn state(&self) -> SerialState {
+        SerialState {
+            ier: self.ier,
+            lcr: self.lcr,
+            mcr: self.mcr,
+            scr: self.scr,
+            dll: self.dll,
+            dlm: self.dlm,
+            fifo_enabled: self.fifo_enabled,
+            thre_pending: self.thre_pending,
+            rx: self.rx.iter().copied().collect(),
+        }
+    }
+
+    /// Replace the guest-visible state with `state`, as on snapshot restore.
+    ///
+    /// If an enabled interrupt condition is pending, the line is raised once.
+    /// The restored interrupt controller normally carries that interrupt
+    /// already, and the 8250 driver tolerates a spurious one (it reads IIR and
+    /// finds nothing, or the same thing). Not raising it risks the opposite:
+    /// a guest waiting for an edge that was never latched, and a console that
+    /// stalls with no error anywhere.
+    pub fn restore_state(&mut self, state: &SerialState) {
+        self.ier = state.ier & IER_MASK;
+        self.lcr = state.lcr;
+        self.mcr = state.mcr & MCR_MASK;
+        self.scr = state.scr;
+        self.dll = state.dll;
+        self.dlm = state.dlm;
+        self.fifo_enabled = state.fifo_enabled;
+        self.thre_pending = state.thre_pending;
+        self.rx.clear();
+        self.rx.extend(state.rx.iter().take(RX_CAPACITY));
+        self.update_interrupt();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +515,64 @@ mod tests {
         s.enqueue_input(b"abc");
         s.write(reg::IIR_FCR, FCR_ENABLE_FIFO | FCR_CLEAR_RCVR);
         assert_eq!(s.read(reg::LSR) & LSR_DR, 0);
+    }
+
+    #[test]
+    fn state_round_trips_through_bytes_and_into_a_fresh_uart() {
+        let (mut s, _) = uart();
+        s.write(reg::LCR, 0x83);
+        s.write(reg::DATA, 0x01); // DLL
+        s.write(reg::LCR, 0x1b);
+        s.write(reg::SCR, 0x5a);
+        s.write(reg::MCR, MCR_DTR | MCR_OUT2);
+        s.write(reg::IIR_FCR, FCR_ENABLE_FIFO);
+        s.enqueue_input(b"queued");
+        let state = s.state();
+        let decoded = SerialState::from_bytes(&state.to_bytes()).unwrap();
+        assert_eq!(decoded, state);
+
+        let (mut t, _) = uart();
+        t.restore_state(&decoded);
+        assert_eq!(t.state(), state);
+        // Behaviour, not just fields: the queued input reads back in order.
+        for &expected in b"queued" {
+            assert_eq!(t.read(reg::DATA), expected);
+        }
+        assert_eq!(t.read(reg::SCR), 0x5a);
+    }
+
+    #[test]
+    fn restore_re_raises_a_pending_interrupt() {
+        let (mut s, _) = uart();
+        s.write(reg::IER, IER_RDI);
+        s.enqueue_input(b"x");
+        let (mut t, irqs) = uart();
+        t.restore_state(&s.state());
+        assert_eq!(irqs.load(Ordering::SeqCst), 1);
+
+        let (quiet, _) = uart();
+        let (mut u, irqs) = uart();
+        u.restore_state(&quiet.state());
+        assert_eq!(irqs.load(Ordering::SeqCst), 0, "nothing pending, nothing raised");
+    }
+
+    #[test]
+    fn state_decoding_rejects_impossible_states() {
+        let (s, _) = uart();
+        let good = s.state().to_bytes();
+        assert!(SerialState::from_bytes(&good[..STATE_FIXED_LEN - 1]).is_err());
+        let mut bad = good.clone();
+        bad[0] = 9;
+        assert!(SerialState::from_bytes(&bad).is_err(), "unknown version");
+        let mut bad = good.clone();
+        bad[8] = 3; // claims 3 queued bytes, has none
+        assert!(SerialState::from_bytes(&bad).is_err());
+        let mut bad = good.clone();
+        bad[1] = 0xf0; // reserved IER bits
+        assert!(SerialState::from_bytes(&bad).is_err());
+        let mut bad = good.clone();
+        bad[8] = (RX_CAPACITY + 1) as u8;
+        bad.extend(std::iter::repeat_n(0, RX_CAPACITY + 1));
+        assert!(SerialState::from_bytes(&bad).is_err(), "more input than the FIFO holds");
     }
 }
