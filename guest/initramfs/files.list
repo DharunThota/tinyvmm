@@ -17,3 +17,5 @@ dir   /tmp        1777 0 0
 dir   /root       0700 0 0
 
 file  /init       initramfs/init  0755 0 0
+# M3: prints the console marker that triggers `tinyvmm --snapshot`.
+file  /bin/snapshot-now initramfs/snapshot-now 0755 0 0

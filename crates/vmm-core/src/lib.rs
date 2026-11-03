@@ -16,6 +16,7 @@ pub mod m0;
 pub mod memory;
 pub mod pc;
 pub mod vm;
+pub mod vmstate;
 
 pub use diagnostic::ExitDiagnostic;
 pub use error::Error;

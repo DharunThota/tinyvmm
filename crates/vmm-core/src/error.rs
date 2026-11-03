@@ -70,6 +70,24 @@ pub enum Error {
     /// `KVM_SET_FPU` failed.
     SetFpu(kvm_ioctls::Error),
 
+    /// A KVM ioctl reading or writing VM state for a snapshot failed. `what`
+    /// names the ioctl.
+    VmState { what: &'static str, source: kvm_ioctls::Error },
+
+    /// `KVM_SET_MSRS` on restore accepted only the first `accepted` of the
+    /// saved MSRs; `rejected` is the index of the first one refused.
+    RestoreMsrs { accepted: usize, total: usize, rejected: u32 },
+
+    /// The snapshot file could not be written, read, or failed validation.
+    Snapshot(snapshot::Error),
+
+    /// The snapshot file is well-formed but its content cannot be restored
+    /// here; the string says why.
+    SnapshotContent(String),
+
+    /// Mapping the snapshot's RAM image from its file failed.
+    MmapSnapshot(std::io::Error),
+
     /// `KVM_SET_MSRS` failed (`Some`), or KVM accepted fewer MSRs than given
     /// (`None`).
     SetMsrs(Option<kvm_ioctls::Error>),
@@ -154,6 +172,14 @@ impl fmt::Display for Error {
             Error::Cpuid(e) => write!(f, "configuring guest CPUID failed: {e}"),
             Error::Lapic(e) => write!(f, "configuring the local APIC failed: {e}"),
             Error::SetFpu(e) => write!(f, "KVM_SET_FPU failed: {e}"),
+            Error::VmState { what, source } => write!(f, "{what} failed: {source}"),
+            Error::RestoreMsrs { accepted, total, rejected } => write!(
+                f,
+                "KVM_SET_MSRS accepted {accepted} of {total} saved MSRs; MSR {rejected:#x} was refused"
+            ),
+            Error::Snapshot(e) => write!(f, "{e}"),
+            Error::SnapshotContent(why) => write!(f, "cannot restore this snapshot: {why}"),
+            Error::MmapSnapshot(e) => write!(f, "mapping the snapshot's RAM image failed: {e}"),
             Error::SetMsrs(Some(e)) => write!(f, "KVM_SET_MSRS failed: {e}"),
             Error::SetMsrs(None) => write!(f, "KVM_SET_MSRS did not accept every boot MSR"),
             Error::Irqfd(e) => write!(f, "setting up an irqfd interrupt line failed: {e}"),
@@ -190,7 +216,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::MmapGuestMemory(e) | Error::Irqfd(e) | Error::SignalSetup(e) => Some(e),
+            Error::MmapGuestMemory(e) | Error::Irqfd(e) | Error::SignalSetup(e) | Error::MmapSnapshot(e) => Some(e),
+            Error::VmState { source, .. } => Some(source),
+            Error::Snapshot(e) => Some(e),
             Error::CreateIrqchip(e) | Error::CreatePit(e) | Error::Cpuid(e) | Error::Lapic(e) | Error::SetFpu(e) => Some(e),
             Error::SetMsrs(Some(e)) => Some(e),
             Error::SetMsrs(None) => None,
@@ -207,5 +235,11 @@ impl std::error::Error for Error {
             Error::KvmRun { source, .. } => Some(source),
             _ => None,
         }
+    }
+}
+
+impl From<snapshot::Error> for Error {
+    fn from(e: snapshot::Error) -> Self {
+        Error::Snapshot(e)
     }
 }

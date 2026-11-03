@@ -115,6 +115,9 @@ pub enum StopReason {
     /// The guest asked to reset the machine, e.g. Linux's `reboot` with
     /// `reboot=k`, which pulses the keyboard controller's reset line.
     GuestReset,
+    /// The exit handler asked for a snapshot (M3). The vCPU is stopped at an
+    /// exit boundary; [`Vm::save_snapshot`] completes that exit before saving.
+    SnapshotRequested,
 }
 
 /// What a handler wants the loop to do after an exit.
@@ -220,11 +223,11 @@ const MSR_IA32_MISC_ENABLE_FAST_STRING: u64 = 1 << 0;
 /// finished with the guest memory mapping before `GuestMemory`'s `Drop` unmaps it.
 /// `vcpu` closes first, then `vm_fd`, then `kvm`, and `memory` unmaps last.
 pub struct Vm {
-    vcpu: VcpuFd,
-    vm_fd: VmFd,
-    kvm: Kvm,
-    memory: GuestMemory,
-    platform: Platform,
+    pub(crate) vcpu: VcpuFd,
+    pub(crate) vm_fd: VmFd,
+    pub(crate) kvm: Kvm,
+    pub(crate) memory: GuestMemory,
+    pub(crate) platform: Platform,
     exit_count: u64,
 }
 
@@ -238,6 +241,18 @@ impl Vm {
     /// Open `/dev/kvm`, verify the API version, and create a VM with one vCPU and
     /// one guest RAM region (FR-1.1, FR-1.2), on the requested platform.
     pub fn with_config(config: VmConfig) -> Result<Self, Error> {
+        let memory = GuestMemory::new(config.ram_base, config.ram_size)?;
+        let vm = Vm::create(config.platform, memory)?;
+        if config.platform == Platform::Pc {
+            vm.setup_pc_vcpu()?;
+        }
+        Ok(vm)
+    }
+
+    /// Build the VM around `memory`, without any per-vCPU setup. Shared by a
+    /// fresh boot ([`Vm::with_config`]) and a snapshot restore, which installs
+    /// saved vCPU state instead (see `vmstate.rs`).
+    pub(crate) fn create(platform: Platform, mut memory: GuestMemory) -> Result<Self, Error> {
         // FR-1.1: open /dev/kvm. Opened O_RDWR|O_CLOEXEC by kvm-ioctls.
         let kvm = Kvm::new().map_err(Error::OpenKvm)?;
 
@@ -270,7 +285,7 @@ impl Vm {
                 .map_err(Error::SetIdentityMapAddress)?;
         }
 
-        if config.platform == Platform::Pc {
+        if platform == Platform::Pc {
             // FR-1.3. The in-kernel PIC, IOAPIC and LAPIC. KVM refuses this once a
             // vCPU exists (api.rst §4.24 KVM_CREATE_IRQCHIP), so it comes first.
             vm_fd.create_irq_chip().map_err(Error::CreateIrqchip)?;
@@ -282,18 +297,13 @@ impl Vm {
             vm_fd.create_pit2(pit).map_err(Error::CreatePit)?;
         }
 
-        // FR-1.2: allocate guest RAM and register it as a memory slot.
-        let mut memory = GuestMemory::new(config.ram_base, config.ram_size)?;
+        // FR-1.2: register guest RAM as a memory slot.
         memory.register(&vm_fd, GUEST_RAM_SLOT)?;
 
         // C1: exactly one vCPU, id 0.
         let vcpu = vm_fd.create_vcpu(0).map_err(Error::CreateVcpu)?;
 
-        let vm = Vm { vcpu, vm_fd, kvm, memory, platform: config.platform, exit_count: 0 };
-        if config.platform == Platform::Pc {
-            vm.setup_pc_vcpu()?;
-        }
-        Ok(vm)
+        Ok(Vm { vcpu, vm_fd, kvm, memory, platform, exit_count: 0 })
     }
 
     /// Per-vCPU state a PC guest needs: CPUID, LAPIC wiring, FPU.

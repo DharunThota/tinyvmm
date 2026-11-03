@@ -1,70 +1,119 @@
-//! `tinyvmm` - boot a Linux guest with its console on this terminal (M1).
+//! `tinyvmm` - boot a Linux guest with its console on this terminal (M1),
+//! snapshot it, and restore clones of it (M3).
 //!
 //! ```text
-//! tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--timeout SECS]
+//! tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [boot and run options]
+//! tinyvmm --restore SNAPSHOT [run options]
+//!
+//! run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]
 //! ```
 //!
 //! The guest's serial console (COM1) is wired to stdout, and stdin is fed to it.
 //! Messages from tinyvmm itself go to stderr, prefixed `tinyvmm:`.
 //!
+//! With `--snapshot PATH`, the first time the guest prints MARKER (default
+//! `TINYVMM:SNAPSHOT-NOW`, which the guest's `snapshot-now` command prints),
+//! tinyvmm stops the vCPU, writes a snapshot to PATH, and exits. With
+//! `--restore`, it resumes that snapshot; guest RAM is the snapshot file
+//! mapped copy-on-write, so any number of clones can run from one file.
+//!
 //! Exit status: 0 when the guest resets itself (`reboot -f`, or after a panic
-//! with `panic=1`; check the log for "Kernel panic"), 1 on any VMM error (with
-//! the SRS C5 diagnostic on stderr), 2 on bad arguments.
+//! with `panic=1`; check the log for "Kernel panic") or a snapshot was written,
+//! 1 on any VMM error (with the SRS C5 diagnostic on stderr), 2 on bad arguments.
 
 use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use devices::serial::Serial;
+use devices::serial::{Serial, SerialState};
+use snapshot::{Section, Tag};
 use vmm_core::boot::DEFAULT_CMDLINE;
-use vmm_core::pc::{PcBus, COM1_GSI};
+use vmm_core::pc::{MarkerWatch, PcBus, COM1_GSI, DEFAULT_SNAPSHOT_MARKER};
 use vmm_core::{Platform, RunPolicy, StopReason, Vm, VmConfig};
+
+/// Snapshot section holding the COM1 UART state (SRS FR-4.3).
+const TAG_UART: Tag = Tag::new("UART");
 
 const DEFAULT_MEM_MIB: usize = 256; // SRS FR-1.2
 
 struct Args {
-    kernel: String,
+    kernel: Option<String>,
     initrd: Option<String>,
     mem_mib: usize,
     cmdline: String,
     timeout: Option<Duration>,
+    snapshot: Option<PathBuf>,
+    snapshot_on: String,
+    restore: Option<PathBuf>,
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--timeout SECS]\n\
-         defaults: --mem {DEFAULT_MEM_MIB}, --cmdline \"{DEFAULT_CMDLINE}\", no timeout"
+        "usage: tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [run options]\n\
+         \x20      tinyvmm --restore SNAPSHOT [run options]\n\
+         run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]\n\
+         defaults: --mem {DEFAULT_MEM_MIB}, --cmdline \"{DEFAULT_CMDLINE}\",\n\
+         \x20         --snapshot-on {DEFAULT_SNAPSHOT_MARKER}, no timeout"
     );
     ExitCode::from(2)
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
-        kernel: String::new(),
+        kernel: None,
         initrd: None,
         mem_mib: DEFAULT_MEM_MIB,
         cmdline: DEFAULT_CMDLINE.to_string(),
         timeout: None,
+        snapshot: None,
+        snapshot_on: DEFAULT_SNAPSHOT_MARKER.to_string(),
+        restore: None,
     };
+    let mut boot_flag_given = false;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
-            "--kernel" => args.kernel = value()?,
-            "--initrd" => args.initrd = Some(value()?),
-            "--mem" => args.mem_mib = value()?.parse().map_err(|_| "--mem takes a number of MiB")?,
-            "--cmdline" => args.cmdline = value()?,
+            "--kernel" => args.kernel = Some(value()?),
+            "--initrd" => {
+                args.initrd = Some(value()?);
+                boot_flag_given = true;
+            }
+            "--mem" => {
+                args.mem_mib = value()?.parse().map_err(|_| "--mem takes a number of MiB")?;
+                boot_flag_given = true;
+            }
+            "--cmdline" => {
+                args.cmdline = value()?;
+                boot_flag_given = true;
+            }
             "--timeout" => {
                 let secs: u64 = value()?.parse().map_err(|_| "--timeout takes whole seconds")?;
                 args.timeout = Some(Duration::from_secs(secs));
             }
+            "--snapshot" => args.snapshot = Some(value()?.into()),
+            "--snapshot-on" => {
+                args.snapshot_on = value()?;
+                if args.snapshot_on.is_empty() {
+                    return Err("--snapshot-on needs a non-empty marker".into());
+                }
+            }
+            "--restore" => args.restore = Some(value()?.into()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    if args.kernel.is_empty() {
-        return Err("--kernel is required".to_string());
+    match (&args.kernel, &args.restore) {
+        (None, None) => return Err("--kernel or --restore is required".into()),
+        (Some(_), Some(_)) => return Err("--kernel and --restore are mutually exclusive".into()),
+        // RAM size, kernel, initramfs and command line all come from the snapshot.
+        (None, Some(_)) if boot_flag_given => {
+            return Err("--initrd, --mem and --cmdline only apply when booting with --kernel".into())
+        }
+        _ => {}
     }
     Ok(args)
 }
@@ -86,6 +135,8 @@ fn main() -> ExitCode {
             eprintln!("tinyvmm: guest halted");
             ExitCode::SUCCESS
         }
+        // run() has written the snapshot and reported it.
+        Ok(StopReason::SnapshotRequested) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("tinyvmm: {e}");
             ExitCode::FAILURE
@@ -94,28 +145,35 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
-    let kernel = std::fs::read(&args.kernel).map_err(|e| format!("reading {}: {e}", args.kernel))?;
-    let initrd = match &args.initrd {
-        Some(p) => Some(std::fs::read(p).map_err(|e| format!("reading {p}: {e}"))?),
-        None => None,
+    let (mut vm, uart_state) = match (&args.kernel, &args.restore) {
+        (Some(kernel), _) => (boot(&args, kernel)?, None),
+        (None, Some(path)) => {
+            let (vm, meta, stats) = Vm::restore_snapshot(path)?;
+            let uart = meta.require(TAG_UART)?;
+            let uart = SerialState::from_bytes(uart).map_err(|why| format!("snapshot UART section: {why}"))?;
+            eprintln!(
+                "tinyvmm: restored {} ({} MiB RAM, copy-on-write) in {:.2} ms (metadata {:.2} ms, KVM state {:.2} ms)",
+                path.display(),
+                vm.memory().size() >> 20,
+                (stats.read + stats.install).as_secs_f64() * 1e3,
+                stats.read.as_secs_f64() * 1e3,
+                stats.install.as_secs_f64() * 1e3,
+            );
+            (vm, Some(uart))
+        }
+        (None, None) => unreachable!("parse_args requires one of them"),
     };
 
-    let mut vm = Vm::with_config(VmConfig {
-        ram_base: 0,
-        ram_size: args.mem_mib << 20,
-        platform: Platform::Pc,
-    })?;
-    let loaded = vm.setup_linux_boot(&kernel, initrd.as_deref(), &args.cmdline)?;
-    eprintln!(
-        "tinyvmm: {} MiB RAM, kernel entry 0x{:x}, initramfs {} bytes",
-        args.mem_mib,
-        loaded.entry,
-        initrd.as_ref().map_or(0, Vec::len)
-    );
-
-    // COM1: output to our stdout, interrupts on IRQ 4.
+    // COM1: output to our stdout (watched for the snapshot marker), interrupts
+    // on IRQ 4.
+    let marker_seen = Arc::new(AtomicBool::new(false));
+    let out = MarkerWatch::new(io::stdout(), &args.snapshot_on, Arc::clone(&marker_seen));
     let irq = vm.irq_line(COM1_GSI)?;
-    let serial = Arc::new(Mutex::new(Serial::new(io::stdout(), Box::new(move || irq.trigger()))));
+    let mut uart = Serial::new(out, Box::new(move || irq.trigger()));
+    if let Some(state) = &uart_state {
+        uart.restore_state(state);
+    }
+    let serial = Arc::new(Mutex::new(uart));
 
     // Host stdin -> guest serial input. Waits while the UART's buffer is full
     // rather than dropping keystrokes. Ends quietly at EOF.
@@ -138,7 +196,10 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
         }
     })?;
 
-    let mut bus = PcBus::new(serial);
+    let mut bus = PcBus::new(Arc::clone(&serial));
+    if args.snapshot.is_some() {
+        bus = bus.with_snapshot_request(marker_seen);
+    }
     let policy = RunPolicy { max_exits: None, deadline: args.timeout };
     let stats = vm.run_with(&policy, &mut bus)?;
     eprintln!(
@@ -146,5 +207,41 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
         stats.exit_count,
         stats.elapsed.as_secs_f64()
     );
+
+    if stats.stop_reason == StopReason::SnapshotRequested {
+        let path = args.snapshot.as_ref().expect("only requested when --snapshot was given");
+        let uart = serial.lock().unwrap().state();
+        let saved = vm.save_snapshot(path, vec![Section { tag: TAG_UART, data: uart.to_bytes() }])?;
+        eprintln!(
+            "tinyvmm: snapshot written to {} ({} MiB RAM, {} MSRs; capture {:.2} ms, write {:.0} ms)",
+            path.display(),
+            saved.ram_size >> 20,
+            saved.msr_count,
+            saved.capture.as_secs_f64() * 1e3,
+            saved.write.as_secs_f64() * 1e3,
+        );
+    }
     Ok(stats.stop_reason)
+}
+
+/// Create a fresh VM and load the kernel, initramfs and command line into it.
+fn boot(args: &Args, kernel_path: &str) -> Result<Vm, Box<dyn std::error::Error>> {
+    let kernel = std::fs::read(kernel_path).map_err(|e| format!("reading {kernel_path}: {e}"))?;
+    let initrd = match &args.initrd {
+        Some(p) => Some(std::fs::read(p).map_err(|e| format!("reading {p}: {e}"))?),
+        None => None,
+    };
+    let mut vm = Vm::with_config(VmConfig {
+        ram_base: 0,
+        ram_size: args.mem_mib << 20,
+        platform: Platform::Pc,
+    })?;
+    let loaded = vm.setup_linux_boot(&kernel, initrd.as_deref(), &args.cmdline)?;
+    eprintln!(
+        "tinyvmm: {} MiB RAM, kernel entry 0x{:x}, initramfs {} bytes",
+        args.mem_mib,
+        loaded.entry,
+        initrd.as_ref().map_or(0, Vec::len)
+    );
+    Ok(vm)
 }

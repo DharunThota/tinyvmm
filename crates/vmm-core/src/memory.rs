@@ -93,6 +93,79 @@ impl GuestMemory {
         })
     }
 
+    /// Map `size` bytes of `file`, starting at `file_offset`, as guest RAM at
+    /// `guest_phys_addr`, copy-on-write (SRS FR-4.6).
+    ///
+    /// `MAP_PRIVATE` makes the mapping start out as the file's pages in the host
+    /// page cache, shared by every process that maps the same file. The first
+    /// write to a page, by the guest or by the VMM, gives this process its own
+    /// anonymous copy of that page; the file is never modified. That is what
+    /// lets N clones of one snapshot run without N copies of their RAM.
+    pub fn from_file_private(
+        guest_phys_addr: u64,
+        size: usize,
+        file: &std::fs::File,
+        file_offset: u64,
+    ) -> Result<Self, Error> {
+        use std::os::fd::AsRawFd;
+
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(Error::MemorySizeNotPageAligned { size });
+        }
+        if guest_phys_addr % PAGE_SIZE as u64 != 0 {
+            return Err(Error::GuestAddressNotPageAligned { addr: guest_phys_addr });
+        }
+        // mmap(2): the offset "must be a multiple of the page size". The
+        // snapshot format guarantees it; checked anyway since a bad value here
+        // would otherwise surface as a bare EINVAL.
+        if file_offset % PAGE_SIZE as u64 != 0 {
+            return Err(Error::MmapSnapshot(std::io::Error::other(format!(
+                "RAM image offset {file_offset:#x} is not page-aligned"
+            ))));
+        }
+        let offset = libc::off_t::try_from(file_offset)
+            .map_err(|_| Error::MmapSnapshot(std::io::Error::other("RAM image offset too large")))?;
+
+        // SAFETY: the kernel chooses the address (null hint). `file` is an open
+        // descriptor for the duration of the call; the mapping holds its own
+        // reference to the file afterwards, so the File may be closed. The
+        // result is MAP_FAILED (checked below) or a page-aligned, readable and
+        // writable mapping of exactly `size` bytes that this struct then owns.
+        // MAP_PRIVATE means no write through it can reach the file, so the
+        // snapshot stays intact for other clones. If the file is shorter than
+        // offset + size, touching the tail would raise SIGBUS; the caller
+        // checks the file length first (snapshot::read_metadata does).
+        let host_addr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_NORESERVE,
+                file.as_raw_fd(),
+                offset,
+            )
+        };
+        if host_addr == libc::MAP_FAILED {
+            return Err(Error::MmapSnapshot(std::io::Error::last_os_error()));
+        }
+        Ok(GuestMemory { host_addr: host_addr.cast::<u8>(), size, guest_phys_addr, slot: None })
+    }
+
+    /// The whole region as a byte slice, for writing a snapshot.
+    ///
+    /// Only meaningful while the vCPU is stopped. The borrow enforces that
+    /// within this crate: running the vCPU needs `&mut Vm`, which cannot
+    /// coexist with this `&` borrow of its memory.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `host_addr` points to `size` readable bytes owned by this
+        // struct for as long as `self` lives, and the returned slice borrows
+        // `self`. Nothing writes the mapping during the borrow: the VMM's own
+        // writers need `&mut self`, and the guest (with KVM on its behalf)
+        // writes only while the vCPU runs, which needs `&mut Vm`. Every byte
+        // is initialized, being either zero-fill or file content.
+        unsafe { std::slice::from_raw_parts(self.host_addr, self.size) }
+    }
+
     /// Register this region with the VM as memory slot `slot` (FR-1.2).
     pub fn register(&mut self, vm: &VmFd, slot: u32) -> Result<(), Error> {
         let region = kvm_userspace_memory_region {

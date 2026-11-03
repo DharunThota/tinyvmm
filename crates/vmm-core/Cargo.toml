@@ -12,6 +12,7 @@ kvm-bindings.workspace = true
 libc.workspace = true
 # Workspace-internal: the device models (no external dependency added).
 devices = { path = "../devices" }
+snapshot = { path = "../snapshot" }  # the snapshot file format (M3)
 
 [[bin]]
 name = "tinyvmm-m0"
