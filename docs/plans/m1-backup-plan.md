@@ -1,6 +1,9 @@
 # M1 backup plan
 
-**Status: PROPOSED — awaiting review. Nothing here is executed without approval.**
+**Status: NOT NEEDED — M1's acceptance test passed on 3 Nov without invoking any tier
+(root cause and fix in docs/STATUS.md). Kept as the record of the plan.**
+
+_Original status: PROPOSED — awaiting review. Nothing here is executed without approval._
 
 M1 (Linux boot) is the riskiest milestone in the project. When a boot fails,
 the machine often gives no output at all. This plan fixes the decision points

@@ -16,3 +16,7 @@ devices = { path = "../devices" }
 [[bin]]
 name = "tinyvmm-m0"
 path = "src/bin/m0.rs"
+
+[[bin]]
+name = "tinyvmm"
+path = "src/bin/tinyvmm.rs"

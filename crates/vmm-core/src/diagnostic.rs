@@ -13,6 +13,8 @@ use std::fmt;
 
 use kvm_ioctls::VcpuFd;
 
+use crate::memory::GuestMemory;
+
 /// A snapshot of vCPU state taken at the moment of an unexpected exit.
 ///
 /// Every field is `Option` because the ioctls that read them can themselves fail
@@ -44,6 +46,13 @@ pub struct ExitDiagnostic {
     pub cs_selector: Option<u16>,
     pub cs_base: Option<u64>,
 
+    /// The six 64-bit words at the top of the guest stack, read through the
+    /// guest's own page tables (`KVM_TRANSLATE`). When the vCPU is sitting at an
+    /// exception handler's first instruction, these are the frame the CPU just
+    /// pushed: error code, interrupted RIP, CS, RFLAGS, RSP, SS (Intel SDM
+    /// Vol. 3A §6.14.2) - i.e. *where* the fault actually happened.
+    pub stack_top: Option<[u64; 6]>,
+
     /// Errors encountered while capturing, so a blank field is never mistaken
     /// for a zero value.
     pub capture_errors: Vec<String>,
@@ -52,7 +61,12 @@ pub struct ExitDiagnostic {
 impl ExitDiagnostic {
     /// Capture vCPU state for `reason`. Never fails; capture problems are recorded
     /// in `capture_errors` instead.
-    pub fn capture(vcpu: &VcpuFd, reason: impl Into<String>, exit_count: u64) -> Self {
+    pub fn capture(
+        vcpu: &VcpuFd,
+        mem: &GuestMemory,
+        reason: impl Into<String>,
+        exit_count: u64,
+    ) -> Self {
         let mut diag = ExitDiagnostic {
             reason: reason.into(),
             exit_count,
@@ -82,6 +96,10 @@ impl ExitDiagnostic {
             Err(e) => diag.capture_errors.push(format!("KVM_GET_SREGS failed: {e}")),
         }
 
+        if let Some(rsp) = diag.rsp {
+            diag.stack_top = read_stack_top(vcpu, mem, rsp);
+        }
+
         diag
     }
 
@@ -95,6 +113,24 @@ impl ExitDiagnostic {
             _ => None,
         }
     }
+}
+
+/// Read six u64 words from guest virtual address `rsp`. Each word is
+/// translated separately, so a read crossing a page boundary is still right.
+/// Returns `None` if any word is unmapped or outside guest RAM.
+fn read_stack_top(vcpu: &VcpuFd, mem: &GuestMemory, rsp: u64) -> Option<[u64; 6]> {
+    let mut words = [0u64; 6];
+    for (i, word) in words.iter_mut().enumerate() {
+        let gva = rsp.wrapping_add(8 * i as u64);
+        let tr = vcpu.translate_gva(gva).ok()?;
+        if tr.valid == 0 {
+            return None;
+        }
+        let offset = tr.physical_address.checked_sub(mem.guest_phys_addr())? as usize;
+        let bytes = mem.read_at(offset, 8).ok()?;
+        *word = u64::from_le_bytes(bytes.try_into().ok()?);
+    }
+    Some(words)
 }
 
 /// Format a control register, decoding the bits that matter for boot debugging.
@@ -169,6 +205,12 @@ impl fmt::Display for ExitDiagnostic {
         fmt_reg(f, "CR3", self.cr3, "page table root")?;
         fmt_reg(f, "CR4", self.cr4, &self.cr4.map(decode_cr4).unwrap_or_default())?;
         fmt_reg(f, "EFER", self.efer, &self.efer.map(decode_efer).unwrap_or_default())?;
+
+        if let Some(w) = self.stack_top {
+            writeln!(f, "  stack at RSP (if at an exception entry: error code, RIP, CS, RFLAGS, RSP, SS):")?;
+            writeln!(f, "           0x{:016x} 0x{:016x} 0x{:016x}", w[0], w[1], w[2])?;
+            writeln!(f, "           0x{:016x} 0x{:016x} 0x{:016x}", w[3], w[4], w[5])?;
+        }
 
         for err in &self.capture_errors {
             writeln!(f, "  !! {err}")?;

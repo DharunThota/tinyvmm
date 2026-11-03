@@ -18,7 +18,7 @@ use std::sync::{Arc, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kvm_bindings::{kvm_fpu, kvm_pit_config, kvm_regs, KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY};
+use kvm_bindings::{kvm_fpu, kvm_msr_entry, kvm_pit_config, kvm_regs, Msrs, KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY};
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 
 use crate::boot;
@@ -208,6 +208,12 @@ const APIC_MODE_NMI: u32 = 0x4;
 const FPU_FCW_INIT: u16 = 0x37f;
 const MXCSR_INIT: u32 = 0x1f80;
 
+/// IA32_MISC_ENABLE, MSR 0x1a0, and its bit 0, Fast-Strings Enable.
+/// SDM Vol. 4, Table 2-2; Linux `arch/x86/include/asm/msr-index.h`
+/// (`MSR_IA32_MISC_ENABLE`, `MSR_IA32_MISC_ENABLE_FAST_STRING_BIT` = 0).
+const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
+const MSR_IA32_MISC_ENABLE_FAST_STRING: u64 = 1 << 0;
+
 /// A virtual machine: one VM fd, one vCPU, one guest RAM region.
 ///
 /// Field order matters. Rust drops fields in declaration order, and KVM must be
@@ -325,6 +331,24 @@ impl Vm {
 
         let fpu = kvm_fpu { fcw: FPU_FCW_INIT, mxcsr: MXCSR_INIT, ..Default::default() };
         self.vcpu.set_fpu(&fpu).map_err(Error::SetFpu)?;
+
+        // IA32_MISC_ENABLE.FastStrings, as PC firmware sets it (Firecracker sets
+        // it too, in its boot MSR list). This is not optional for us: with the bit
+        // clear, Linux logs "Disabled fast string operations" and clears ERMS,
+        // but CPUID still passes the host's FSRM through. 5.10's __memmove then
+        // has its "fewer than 32 bytes" check patched out (because of FSRM) but
+        // not its `rep movsb` path patched in (that needs ERMS), so a short copy
+        // underflows its length and copies through memory until it erases the
+        // page tables. Found on M1 with a hardware write watchpoint on the
+        // direct-map PDPT entry; the writer was memmove under printk.
+        let misc_enable = [kvm_msr_entry { index: MSR_IA32_MISC_ENABLE, data: MSR_IA32_MISC_ENABLE_FAST_STRING, ..Default::default() }];
+        let msrs = Msrs::from_entries(&misc_enable).map_err(|_| Error::SetMsrs(None))?;
+        let written = self.vcpu.set_msrs(&msrs).map_err(|e| Error::SetMsrs(Some(e)))?;
+        if written != misc_enable.len() {
+            // KVM_SET_MSRS stops at the first MSR it rejects and returns how many
+            // it accepted, rather than failing.
+            return Err(Error::SetMsrs(None));
+        }
         Ok(())
     }
 
@@ -469,6 +493,7 @@ impl Vm {
                 if started.elapsed() > deadline {
                     let diag = ExitDiagnostic::capture(
                         &self.vcpu,
+                        &self.memory,
                         "wall-clock deadline exceeded",
                         self.exit_count,
                     );
@@ -482,7 +507,7 @@ impl Vm {
             if let Some(budget) = policy.max_exits {
                 if self.exit_count >= budget {
                     let diag =
-                        ExitDiagnostic::capture(&self.vcpu, "exit budget exhausted", self.exit_count);
+                        ExitDiagnostic::capture(&self.vcpu, &self.memory, "exit budget exhausted", self.exit_count);
                     return Err(Error::ExitBudgetExhausted {
                         budget,
                         diagnostic: Box::new(diag),
@@ -501,7 +526,7 @@ impl Vm {
                 }
                 Err(e) => {
                     let diag =
-                        ExitDiagnostic::capture(&self.vcpu, "KVM_RUN returned an error", self.exit_count);
+                        ExitDiagnostic::capture(&self.vcpu, &self.memory, "KVM_RUN returned an error", self.exit_count);
                     return Err(Error::KvmRun {
                         source: e,
                         diagnostic: Box::new(diag),
@@ -528,7 +553,7 @@ impl Vm {
                 // the guest state we installed was rejected before it ran.
                 other => {
                     let reason = describe_exit(&other);
-                    let diag = ExitDiagnostic::capture(&self.vcpu, reason, self.exit_count);
+                    let diag = ExitDiagnostic::capture(&self.vcpu, &self.memory, reason, self.exit_count);
                     return Err(Error::UnhandledExit(Box::new(diag)));
                 }
             };

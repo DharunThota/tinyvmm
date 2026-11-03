@@ -70,6 +70,10 @@ pub enum Error {
     /// `KVM_SET_FPU` failed.
     SetFpu(kvm_ioctls::Error),
 
+    /// `KVM_SET_MSRS` failed (`Some`), or KVM accepted fewer MSRs than given
+    /// (`None`).
+    SetMsrs(Option<kvm_ioctls::Error>),
+
     /// Creating an eventfd or registering it with `KVM_IRQFD` failed.
     Irqfd(std::io::Error),
 
@@ -150,6 +154,8 @@ impl fmt::Display for Error {
             Error::Cpuid(e) => write!(f, "configuring guest CPUID failed: {e}"),
             Error::Lapic(e) => write!(f, "configuring the local APIC failed: {e}"),
             Error::SetFpu(e) => write!(f, "KVM_SET_FPU failed: {e}"),
+            Error::SetMsrs(Some(e)) => write!(f, "KVM_SET_MSRS failed: {e}"),
+            Error::SetMsrs(None) => write!(f, "KVM_SET_MSRS did not accept every boot MSR"),
             Error::Irqfd(e) => write!(f, "setting up an irqfd interrupt line failed: {e}"),
             Error::SignalSetup(e) => write!(f, "installing the vCPU kick signal handler failed: {e}"),
             Error::InvalidKernel(why) => write!(f, "cannot load the kernel image: {why}"),
@@ -186,6 +192,8 @@ impl std::error::Error for Error {
         match self {
             Error::MmapGuestMemory(e) | Error::Irqfd(e) | Error::SignalSetup(e) => Some(e),
             Error::CreateIrqchip(e) | Error::CreatePit(e) | Error::Cpuid(e) | Error::Lapic(e) | Error::SetFpu(e) => Some(e),
+            Error::SetMsrs(Some(e)) => Some(e),
+            Error::SetMsrs(None) => None,
             Error::OpenKvm(e)
             | Error::CreateVm(e)
             | Error::CreateVcpu(e)
