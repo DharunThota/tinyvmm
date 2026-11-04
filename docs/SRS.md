@@ -15,6 +15,7 @@
 |---|---|---|
 | 1.0 | 13 Sep 2026 | Initial specification: two contributions (A3 trace-guided lazy restore, S1 fork safety), milestones M0–M7. |
 | 1.1 | 30 Oct 2026 | Scope narrowed to a single contribution (S1). A3, virtio and lazy restore moved to future work. Novelty claim corrected against prior art. Evaluation redesigned. Details below. |
+| 1.2 | 4 Nov 2026 | FR-6.6: the demonstrator is dynamically linked, not static. An `LD_PRELOAD` shim (FR-6.5) cannot attach to a static binary, so v1.1 contradicted itself. The guest initramfs therefore carries a dynamic loader and libc, copied from the build host's glibc, whose version is recorded in `docs/STATUS.md`. The agent (FR-6.4) stays static. |
 
 **What changed in 1.1, and why:**
 
@@ -196,7 +197,7 @@ Kept for continuity of numbering. Not built for this submission; see §0, item 1
 - **FR-6.3** The UUID is drawn from the host CSPRNG (`getrandom`) and is the guest's source of fresh entropy after a restore. *(Version 1.0 specified virtio-rng here; that is now future work, FR-3.)*
 - **FR-6.4** Provide a **guest agent** (static userspace binary in the initramfs) that watches the generation device through `/dev/mem`. On a change, it writes the fresh UUID into the kernel pool via `/dev/urandom`, credits it via the `RNDADDENTROPY` ioctl on `/dev/random`, forces an immediate CRNG reseed via `RNDRESEEDCRNG`, then notifies registered watchers. The forced reseed matters: it is what invalidates vDSO `getrandom()` state at once, rather than at the next scheduled reseed.
 - **FR-6.5** Provide a **userspace reseed shim** (`LD_PRELOAD`) registering as a watcher, intercepting PRNG entry points, forcing reseed when the observed generation differs from the cached one.
-- **FR-6.6** Provide a **vulnerability demonstrator**: a static guest binary that seeds a userspace PRNG then prints random bytes, a UUID, and a synthetic TLS client nonce. Across N clones it must produce identical output with mitigation disabled and distinct output with it enabled.
+- **FR-6.6** Provide a **vulnerability demonstrator**: a dynamically linked guest binary (so the FR-6.5 shim can attach; v1.2) that seeds a userspace PRNG then prints random bytes, a UUID, and a synthetic TLS client nonce. Across N clones it must produce identical output with mitigation disabled and distinct output with it enabled.
 
 ### FR-7 — Readiness Barrier (S1, the contribution)
 

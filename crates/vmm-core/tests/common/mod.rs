@@ -116,12 +116,25 @@ impl Guest {
     /// Block until `needle` appears after the previous match; return the
     /// console text between the previous match and the end of this one.
     pub fn wait_for(&mut self, needle: &str) -> String {
+        let from = self.cursor;
+        let end = self.wait_from(from, needle);
+        let between = String::from_utf8_lossy(&self.seen[from..end]).into_owned();
+        self.cursor = end;
+        between
+    }
+
+    /// Block until `needle` appears anywhere in the console so far, for
+    /// output whose position relative to other output is not fixed (another
+    /// process writing to the same console). Does not move the cursor.
+    pub fn wait_for_anywhere(&mut self, needle: &str) {
+        self.wait_from(0, needle);
+    }
+
+    /// Offset just past the first `needle` at or after `from`, waiting for it.
+    fn wait_from(&mut self, from: usize, needle: &str) -> usize {
         loop {
-            if let Some(pos) = find(&self.seen[self.cursor..], needle.as_bytes()) {
-                let end = self.cursor + pos + needle.len();
-                let between = String::from_utf8_lossy(&self.seen[self.cursor..end]).into_owned();
-                self.cursor = end;
-                return between;
+            if let Some(pos) = find(&self.seen[from..], needle.as_bytes()) {
+                return from + pos + needle.len();
             }
             let left = TEST_TIMEOUT.saturating_sub(self.started.elapsed());
             match self.rx.recv_timeout(left) {
