@@ -11,7 +11,7 @@ resolver = "2"
 members = [
     "crates/vmm-core",      # KVM setup, vCPU loop, memory, boot protocol
     "crates/devices",       # UART, virtio-MMIO, virtqueue, console, rng, genid   (M2+)
-    "crates/snapshot",      # state capture, serialization, restore, CoW clone    (M3+)
+    "crates/snapshot",      # snapshot file format: header, sections, CRC (M3); capture/restore live in vmm-core
     "crates/uffd-restore",  # userfaultfd paging, trace record/replay, prefetch   (M4+)
     "crates/genid",         # generation counter, watcher registry, barrier       (M6+)
 ]

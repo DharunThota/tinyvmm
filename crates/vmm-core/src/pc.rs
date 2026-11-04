@@ -14,8 +14,15 @@
 //! (`Platform::Pc`), so they never reach this code.
 //!
 //! Set `TINYVMM_TRACE_IO=1` to log every access to a port nothing emulates.
+//!
+//! Snapshot trigger (M3): a [`MarkerWatch`] around the console output raises a
+//! flag when the guest prints a chosen marker, and a bus built with
+//! [`PcBus::with_snapshot_request`] turns that flag into
+//! [`StopReason::SnapshotRequested`] at the end of the same exit.
 
+use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use devices::serial::{Serial, PORT_COUNT};
@@ -31,15 +38,68 @@ pub const COM1_GSI: u32 = 4;
 pub const I8042_COMMAND_PORT: u16 = 0x64;
 pub const I8042_CMD_RESET_CPU: u8 = 0xfe;
 
+/// Snapshot marker printed by the initramfs helper `/bin/snapshot-now`.
+pub const DEFAULT_SNAPSHOT_MARKER: &str = "TINYVMM:SNAPSHOT-NOW";
+
+/// A writer that passes everything through to `inner` and sets `seen` once
+/// the byte stream contains `marker`. Matches across write boundaries, since
+/// the UART delivers the console one byte per write.
+pub struct MarkerWatch<W: Write> {
+    inner: W,
+    marker: Vec<u8>,
+    window: VecDeque<u8>,
+    seen: Arc<AtomicBool>,
+}
+
+impl<W: Write> MarkerWatch<W> {
+    /// `marker` must not be empty.
+    pub fn new(inner: W, marker: &str, seen: Arc<AtomicBool>) -> Self {
+        assert!(!marker.is_empty(), "an empty marker would match at once");
+        MarkerWatch { inner, marker: marker.as_bytes().to_vec(), window: VecDeque::new(), seen }
+    }
+}
+
+impl<W: Write> Write for MarkerWatch<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for &b in buf {
+            if self.window.len() == self.marker.len() {
+                self.window.pop_front();
+            }
+            self.window.push_back(b);
+            if self.window.iter().eq(self.marker.iter()) {
+                self.seen.store(true, Ordering::Release);
+            }
+        }
+        self.inner.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// The I/O-port side of the machine.
 pub struct PcBus<W: Write> {
     serial: Arc<Mutex<Serial<W>>>,
     trace_unknown: bool,
+    snapshot_request: Option<Arc<AtomicBool>>,
 }
 
 impl<W: Write> PcBus<W> {
     pub fn new(serial: Arc<Mutex<Serial<W>>>) -> Self {
-        PcBus { serial, trace_unknown: std::env::var_os("TINYVMM_TRACE_IO").is_some() }
+        PcBus { serial, trace_unknown: std::env::var_os("TINYVMM_TRACE_IO").is_some(), snapshot_request: None }
+    }
+
+    /// Stop with [`StopReason::SnapshotRequested`] after the first exit at
+    /// which `flag` is set (it is cleared when acted on).
+    pub fn with_snapshot_request(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.snapshot_request = Some(flag);
+        self
+    }
+
+    fn snapshot_requested(&self) -> bool {
+        self.snapshot_request.as_ref().is_some_and(|f| f.swap(false, Ordering::AcqRel))
     }
 
     fn com1_offset(port: u16) -> Option<u8> {
@@ -65,6 +125,9 @@ impl<W: Write> ExitHandler for PcBus<W> {
     fn io_out(&mut self, port: u16, data: &[u8]) -> ExitAction {
         if let (Some(offset), [byte]) = (Self::com1_offset(port), data) {
             self.serial.lock().unwrap().write(offset, *byte);
+            if self.snapshot_requested() {
+                return ExitAction::Stop(StopReason::SnapshotRequested);
+            }
         } else if port == I8042_COMMAND_PORT && data.first() == Some(&I8042_CMD_RESET_CPU) {
             return ExitAction::Stop(StopReason::GuestReset);
         } else if self.trace_unknown {
@@ -106,5 +169,33 @@ mod tests {
         let mut v = [0u8; 2];
         b.io_in(0x2f8, &mut v);
         assert_eq!(v, [0xff, 0xff]);
+    }
+
+    #[test]
+    fn marker_across_single_byte_writes_requests_a_snapshot_once() {
+        let seen = Arc::new(AtomicBool::new(false));
+        let out = MarkerWatch::new(Vec::new(), "SNAP!", Arc::clone(&seen));
+        let mut b = PcBus::new(Arc::new(Mutex::new(Serial::new(out, Box::new(|| {})))))
+            .with_snapshot_request(Arc::clone(&seen));
+        // "SNASNAP!": a false start, then the marker; byte by byte, as the UART sends.
+        let mut actions = Vec::new();
+        for &c in b"SNASNAP!x" {
+            actions.push(b.io_out(COM1_BASE, &[c]));
+        }
+        let stop = ExitAction::Stop(StopReason::SnapshotRequested);
+        assert_eq!(actions.iter().filter(|&&a| a == stop).count(), 1);
+        assert_eq!(actions[7], stop, "stops on the marker's last byte");
+        assert!(!seen.load(Ordering::Acquire), "the request is consumed");
+    }
+
+    #[test]
+    fn marker_watch_passes_output_through_unchanged() {
+        let seen = Arc::new(AtomicBool::new(false));
+        let mut w = MarkerWatch::new(Vec::new(), "abc", Arc::clone(&seen));
+        w.write_all(b"xxab").unwrap();
+        assert!(!seen.load(Ordering::Acquire));
+        w.write_all(b"cyy").unwrap();
+        assert!(seen.load(Ordering::Acquire));
+        assert_eq!(w.inner, b"xxabcyy");
     }
 }

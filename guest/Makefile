@@ -14,7 +14,7 @@ all: $(BUILD)/forkdemo $(BUILD)/libgenidshim.so
 # `all`: M6L's tests must keep building on a machine that has not fetched it.
 initramfs: $(BUILD)/initramfs.cpio
 
-$(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init tools/mkcpio.py cache/busybox | $(BUILD)
+$(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-now tools/mkcpio.py cache/busybox | $(BUILD)
 	python3 -I tools/mkcpio.py initramfs/files.list $@ .
 
 cache/busybox:

@@ -1,0 +1,7 @@
+#!/bin/sh
+# snapshot-now - ask tinyvmm to snapshot this VM (M3).
+#
+# Prints the marker that `tinyvmm --snapshot PATH` watches the console for.
+# The marker is assembled at run time, so the shell echoing the typed
+# command line can never contain it by accident.
+printf '%s:%s\n' TINYVMM SNAPSHOT-NOW
