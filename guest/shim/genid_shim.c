@@ -20,6 +20,15 @@
  * duplication (a session key, a pre-generated nonce). Reseeding changes future
  * output only. The demo prints one such value to show this.
  *
+ * Where the record comes from:
+ *   - M6L (host, no VMM): a fork harness installs it on file descriptor
+ *     GENID_FD, read with pread();
+ *   - M6 (inside a tinyvmm guest): the generation-ID MMIO device, found via
+ *     the kernel command line and mapped from /dev/mem (genid_mmio.h). Each
+ *     check costs one MMIO exit, about a microsecond or two; the UUID is read
+ *     only when the generation has moved.
+ * The descriptor is tried first, so M6L behaves exactly as before.
+ *
  * Simplification: srandom() takes a 32-bit seed, so the reseed folds the
  * 128-bit UUID down to 32 bits. That is enough to make clones diverge, which is
  * what M6L measures. A production shim would replace the generator's full state.
@@ -33,6 +42,7 @@
 #include <unistd.h>
 
 #include "genid.h"
+#include "genid_mmio.h"
 
 static long (*real_random)(void);
 static void (*real_srandom)(unsigned int);
@@ -68,6 +78,10 @@ static void shim_init(void)
     verbose      = getenv("GENID_SHIM_VERBOSE") != NULL;
 }
 
+/* The device page, mapped on first use inside a tinyvmm guest. */
+static volatile uint32_t *mmio_regs;
+static int mmio_probed;
+
 /* Read the generation record. Returns 0 on success, -1 if there is no valid
  * record (no device installed); then the shim simply passes calls through. */
 static int read_record(uint32_t *generation, uint8_t uuid[16])
@@ -75,14 +89,28 @@ static int read_record(uint32_t *generation, uint8_t uuid[16])
     uint8_t rec[GENID_RECORD_SIZE];
     uint32_t magic;
 
-    if (pread(GENID_FD, rec, sizeof rec, 0) != (ssize_t)sizeof rec)
+    if (pread(GENID_FD, rec, sizeof rec, 0) == (ssize_t)sizeof rec) {
+        memcpy(&magic, rec + GENID_OFF_MAGIC, sizeof magic);
+        if (magic != GENID_MAGIC)
+            return -1;
+        memcpy(generation, rec + GENID_OFF_GENERATION, sizeof *generation);
+        if (uuid != NULL)
+            memcpy(uuid, rec + GENID_OFF_UUID, 16);
+        return 0;
+    }
+
+    /* Not thread-safe, like the rest of this shim: the demo is single-threaded,
+     * and a threaded consumer would need pthread_once here and a lock around
+     * the generation check. */
+    if (!mmio_probed) {
+        mmio_regs = genid_mmio_open();
+        mmio_probed = 1;
+    }
+    if (mmio_regs == NULL)
         return -1;
-    memcpy(&magic, rec + GENID_OFF_MAGIC, sizeof magic);
-    if (magic != GENID_MAGIC)
-        return -1;
-    memcpy(generation, rec + GENID_OFF_GENERATION, sizeof *generation);
+    *generation = genid_mmio_generation(mmio_regs);
     if (uuid != NULL)
-        memcpy(uuid, rec + GENID_OFF_UUID, 16);
+        genid_mmio_uuid(mmio_regs, uuid);
     return 0;
 }
 
@@ -103,7 +131,7 @@ static void check_generation(void)
     uint32_t generation;
     uint8_t uuid[16];
 
-    if (read_record(&generation, uuid) != 0)
+    if (read_record(&generation, NULL) != 0)
         return;                         /* no device: pass through */
 
     if (!have_seeded_generation) {      /* first sight: adopt it */
@@ -117,6 +145,8 @@ static void check_generation(void)
     /* The generation moved: this memory was duplicated. Reseed from the
      * record's fresh UUID before the caller draws anything. glibc's rand()
      * shares random()'s state, so one srandom() covers both. */
+    if (read_record(&generation, uuid) != 0)
+        return;
     real_srandom(fold_uuid(uuid));
     if (verbose)
         fprintf(stderr, "genid_shim: generation %u -> %u, reseeded\n",

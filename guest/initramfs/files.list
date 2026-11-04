@@ -19,3 +19,16 @@ dir   /root       0700 0 0
 file  /init       initramfs/init  0755 0 0
 # M3: prints the console marker that triggers `tinyvmm --snapshot`.
 file  /bin/snapshot-now initramfs/snapshot-now 0755 0 0
+
+# M6: fork safety inside the guest.
+file  /bin/genid-agent build/genid-agent 0755 0 0
+file  /bin/vmdemo      build/vmdemo      0755 0 0
+dir   /lib        0755 0 0
+file  /lib/libgenidshim.so build/libgenidshim.so 0755 0 0
+# The dynamic loader at the path in vmdemo's PT_INTERP, and libc where that
+# loader searches by default. Copied from the host (see guest/Makefile).
+dir   /lib64      0755 0 0
+file  /lib64/ld-linux-x86-64.so.2 build/sysroot/ld-linux-x86-64.so.2 0755 0 0
+dir   /usr        0755 0 0
+dir   /usr/lib    0755 0 0
+file  /usr/lib/libc.so.6 build/sysroot/libc.so.6 0755 0 0

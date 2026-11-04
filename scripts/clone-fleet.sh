@@ -32,51 +32,11 @@ done
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$root/target/clone-fleet"
+tag=clone-fleet
 base="$work/base.snap"
-vmm="$root/target/release/tinyvmm"
-PROMPT='tinyvmm:/# '
-WAIT_SECS=30      # per wait for guest output
-VMM_TIMEOUT=60    # tinyvmm's own deadline per VM
-
-if [[ ! -f "$root/guest/cache/vmlinux" || ! -f "$root/guest/cache/busybox" ]]; then
-    "$root/scripts/fetch-guest.sh"
-fi
-make -s -C "$root/guest" initramfs
-cargo build --release --quiet --manifest-path "$root/Cargo.toml" --bin tinyvmm
-mkdir -p "$work"
-
-pids=()
-cleanup() {
-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-}
-trap cleanup EXIT
-
-# wait_for FILE TEXT: until TEXT appears in FILE, or fail after WAIT_SECS.
-wait_for() {
-    local file="$1" text="$2" deadline=$((SECONDS + WAIT_SECS))
-    until grep -qF -- "$text" "$file" 2>/dev/null; do
-        if (( SECONDS >= deadline )); then
-            echo "clone-fleet: timed out after ${WAIT_SECS}s waiting for '$text' in $file:" >&2
-            tail -n 20 "$file" >&2
-            exit 1
-        fi
-        sleep 0.05
-    done
-}
-
-# start NAME ARGS...: run tinyvmm with stdin from a FIFO (left open on fd
-# 10+slot) and console + messages in $work/NAME.log.
-slot=0
-start() {
-    local name="$1"; shift
-    rm -f "$work/$name.in" "$work/$name.log"
-    mkfifo "$work/$name.in"
-    "$vmm" "$@" --timeout "$VMM_TIMEOUT" < "$work/$name.in" > "$work/$name.log" 2>&1 &
-    pids+=("$!")
-    eval "exec $((10 + slot))>\"\$work/\$name.in\""
-    slot=$((slot + 1))
-}
-send() { local fd=$((10 + $1)); printf '%s\n' "$2" >&"$fd"; }
+# shellcheck source=lib/guest.sh
+source "$root/scripts/lib/guest.sh"
+prepare_guest
 
 if (( fresh )) || [[ ! -f "$base" ]]; then
     echo "clone-fleet: booting the base VM and snapshotting it mid-session"
@@ -87,8 +47,7 @@ if (( fresh )) || [[ ! -f "$base" ]]; then
         echo "clone-fleet: the base VM failed:" >&2; tail -n 30 "$work/base.log" >&2; exit 1
     fi
     grep -h "snapshot written" "$work/base.log" | sed 's/^/  /'
-    eval "exec 10>&-"
-    pids=(); slot=0
+    forget_guests
 fi
 
 echo "clone-fleet: restoring $n clones of $base"

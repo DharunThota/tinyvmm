@@ -14,17 +14,35 @@ all: $(BUILD)/forkdemo $(BUILD)/libgenidshim.so
 # `all`: M6L's tests must keep building on a machine that has not fetched it.
 initramfs: $(BUILD)/initramfs.cpio
 
-$(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-now tools/mkcpio.py cache/busybox | $(BUILD)
+# M6 guest programs. The agent is static. vmdemo is dynamic so that the
+# LD_PRELOAD shim can attach to it, which means the guest needs a dynamic
+# loader and libc: this host's glibc, copied in (decision of 4 Nov; its
+# version is recorded in docs/STATUS.md, since Arch updates change it).
+GLIBC_DIR ?= /usr/lib
+GUEST_BINS := $(BUILD)/genid-agent $(BUILD)/vmdemo $(BUILD)/libgenidshim.so \
+              $(BUILD)/sysroot/ld-linux-x86-64.so.2 $(BUILD)/sysroot/libc.so.6
+
+$(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-now tools/mkcpio.py cache/busybox $(GUEST_BINS) | $(BUILD)
 	python3 -I tools/mkcpio.py initramfs/files.list $@ .
+
+$(BUILD)/genid-agent: agent/genid_agent.c include/genid.h include/genid_mmio.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -static -o $@ agent/genid_agent.c
+
+$(BUILD)/vmdemo: demo/vmdemo.c demo/workload.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -o $@ demo/vmdemo.c
+
+$(BUILD)/sysroot/%: $(GLIBC_DIR)/% | $(BUILD)
+	mkdir -p $(BUILD)/sysroot
+	cp $< $@
 
 cache/busybox:
 	@echo "guest/cache/busybox is missing: run scripts/fetch-guest.sh first" >&2
 	@false
 
-$(BUILD)/forkdemo: demo/forkdemo.c include/genid.h | $(BUILD)
+$(BUILD)/forkdemo: demo/forkdemo.c demo/workload.h include/genid.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -o $@ demo/forkdemo.c
 
-$(BUILD)/libgenidshim.so: shim/genid_shim.c include/genid.h | $(BUILD)
+$(BUILD)/libgenidshim.so: shim/genid_shim.c include/genid.h include/genid_mmio.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -fPIC -shared -o $@ shim/genid_shim.c -ldl
 
 $(BUILD):
