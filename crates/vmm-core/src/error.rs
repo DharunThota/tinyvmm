@@ -44,6 +44,9 @@ pub enum Error {
     /// `KVM_SET_USER_MEMORY_REGION` failed for the given slot.
     SetUserMemoryRegion { slot: u32, source: kvm_ioctls::Error },
 
+    /// Guest RAM would reach into the MMIO gap where devices live.
+    RamOverlapsMmioGap { ram_end: u64, gap_start: u64 },
+
     /// A guest memory access would fall outside the region.
     GuestMemoryOutOfBounds { offset: usize, len: usize, size: usize },
 
@@ -175,6 +178,11 @@ impl fmt::Display for Error {
             Error::Cpuid(e) => write!(f, "configuring guest CPUID failed: {e}"),
             Error::Lapic(e) => write!(f, "configuring the local APIC failed: {e}"),
             Error::SetFpu(e) => write!(f, "KVM_SET_FPU failed: {e}"),
+            Error::RamOverlapsMmioGap { ram_end, gap_start } => write!(
+                f,
+                "guest RAM would end at 0x{ram_end:x}, inside the MMIO gap at 0x{gap_start:x}; use at most {} MiB",
+                gap_start >> 20
+            ),
             Error::VmState { what, source } => write!(f, "{what} failed: {source}"),
             Error::RestoreMsrs { accepted, total, rejected } => write!(
                 f,

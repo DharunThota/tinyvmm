@@ -17,6 +17,10 @@
 //! `--restore`, it resumes that snapshot; guest RAM is the snapshot file
 //! mapped copy-on-write, so any number of clones can run from one file.
 //!
+//! The guest sees a generation-ID device at 0xd000_0000 (M6): generation 1 at
+//! boot, and on every restore the snapshot's generation + 1 with a fresh
+//! UUID from the host CSPRNG (SRS FR-6.2, FR-6.3).
+//!
 //! Exit status: 0 when the guest resets itself (`reboot -f`, or after a panic
 //! with `panic=1`; check the log for "Kernel panic") or a snapshot was written,
 //! 1 on any VMM error (with the SRS C5 diagnostic on stderr), 2 on bad arguments.
@@ -29,14 +33,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use devices::genid::GenIdDevice;
 use devices::serial::{Serial, SerialState};
+use genid::Generation;
 use snapshot::{Section, Tag};
 use vmm_core::boot::DEFAULT_CMDLINE;
 use vmm_core::pc::{MarkerWatch, PcBus, COM1_GSI, DEFAULT_SNAPSHOT_MARKER};
 use vmm_core::{Platform, RunPolicy, StopReason, Vm, VmConfig};
 
-/// Snapshot section holding the COM1 UART state (SRS FR-4.3).
+/// Snapshot sections for device state (SRS FR-4.3): the COM1 UART, and the
+/// generation the snapshotted VM was running as.
 const TAG_UART: Tag = Tag::new("UART");
+const TAG_GENID: Tag = Tag::new("GENID");
 
 const DEFAULT_MEM_MIB: usize = 256; // SRS FR-1.2
 
@@ -145,12 +153,15 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
-    let (mut vm, uart_state) = match (&args.kernel, &args.restore) {
-        (Some(kernel), _) => (boot(&args, kernel)?, None),
+    let (mut vm, uart_state, generation) = match (&args.kernel, &args.restore) {
+        (Some(kernel), _) => (boot(&args, kernel)?, None, Generation::boot()?),
         (None, Some(path)) => {
             let (vm, meta, stats) = Vm::restore_snapshot(path)?;
             let uart = meta.require(TAG_UART)?;
             let uart = SerialState::from_bytes(uart).map_err(|why| format!("snapshot UART section: {why}"))?;
+            // FR-6.2: this copy is a new generation, with its own UUID.
+            let parent = Generation::from_bytes(meta.require(TAG_GENID)?)?;
+            let generation = parent.after_restore()?;
             eprintln!(
                 "tinyvmm: restored {} ({} MiB RAM, copy-on-write) in {:.2} ms (metadata {:.2} ms, KVM state {:.2} ms)",
                 path.display(),
@@ -159,10 +170,12 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
                 stats.read.as_secs_f64() * 1e3,
                 stats.install.as_secs_f64() * 1e3,
             );
-            (vm, Some(uart))
+            eprintln!("tinyvmm: generation {} -> {}", parent.counter, generation.counter);
+            (vm, Some(uart), generation)
         }
         (None, None) => unreachable!("parse_args requires one of them"),
     };
+    eprintln!("tinyvmm: generation {} uuid {}", generation.counter, hex(&generation.uuid));
 
     // COM1: output to our stdout (watched for the snapshot marker), interrupts
     // on IRQ 4.
@@ -196,7 +209,7 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
         }
     })?;
 
-    let mut bus = PcBus::new(Arc::clone(&serial));
+    let mut bus = PcBus::new(Arc::clone(&serial)).with_genid(GenIdDevice::new(generation.counter, generation.uuid));
     if args.snapshot.is_some() {
         bus = bus.with_snapshot_request(marker_seen);
     }
@@ -211,7 +224,11 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
     if stats.stop_reason == StopReason::SnapshotRequested {
         let path = args.snapshot.as_ref().expect("only requested when --snapshot was given");
         let uart = serial.lock().unwrap().state();
-        let saved = vm.save_snapshot(path, vec![Section { tag: TAG_UART, data: uart.to_bytes() }])?;
+        let devices = vec![
+            Section { tag: TAG_UART, data: uart.to_bytes() },
+            Section { tag: TAG_GENID, data: generation.to_bytes() },
+        ];
+        let saved = vm.save_snapshot(path, devices)?;
         eprintln!(
             "tinyvmm: snapshot written to {} ({} MiB RAM, {} MSRs; capture {:.2} ms, write {:.0} ms)",
             path.display(),
@@ -244,4 +261,8 @@ fn boot(args: &Args, kernel_path: &str) -> Result<Vm, Box<dyn std::error::Error>
         initrd.as_ref().map_or(0, Vec::len)
     );
     Ok(vm)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

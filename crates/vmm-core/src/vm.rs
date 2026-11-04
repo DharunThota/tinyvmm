@@ -128,12 +128,24 @@ pub enum ExitAction {
 }
 
 /// Device emulation behind the run loop: everything the guest reaches through
-/// I/O ports. MMIO is not routed yet; an MMIO exit is reported as unhandled.
+/// I/O ports, and MMIO from M6.
 pub trait ExitHandler {
     /// The guest executed `IN`. Fill `data` with what the port returns.
     fn io_in(&mut self, port: u16, data: &mut [u8]) -> ExitAction;
     /// The guest executed `OUT` of `data` to `port`.
     fn io_out(&mut self, port: u16, data: &[u8]) -> ExitAction;
+
+    /// The guest read `data.len()` bytes of guest-physical `addr`, which no
+    /// memory slot backs. Return `None` if no device lives there: the loop
+    /// then stops with the C5 diagnostic, because a guest touching an address
+    /// nothing emulates is a bug to see, not a value to make up.
+    fn mmio_read(&mut self, _addr: u64, _data: &mut [u8]) -> Option<ExitAction> {
+        None
+    }
+    /// The guest wrote `data` to guest-physical `addr`. `None` as above.
+    fn mmio_write(&mut self, _addr: u64, _data: &[u8]) -> Option<ExitAction> {
+        None
+    }
 }
 
 /// What a run produced, whatever the platform.
@@ -253,6 +265,15 @@ impl Vm {
     /// fresh boot ([`Vm::with_config`]) and a snapshot restore, which installs
     /// saved vCPU state instead (see `vmstate.rs`).
     pub(crate) fn create(platform: Platform, mut memory: GuestMemory) -> Result<Self, Error> {
+        if platform == Platform::Pc {
+            // A slot over the MMIO gap would swallow device accesses: KVM
+            // serves them from RAM and the device never sees an exit.
+            let ram_end = memory.guest_phys_addr() + memory.size() as u64;
+            if ram_end > boot::MMIO_GAP_START {
+                return Err(Error::RamOverlapsMmioGap { ram_end, gap_start: boot::MMIO_GAP_START });
+            }
+        }
+
         // FR-1.1: open /dev/kvm. Opened O_RDWR|O_CLOEXEC by kvm-ioctls.
         let kvm = Kvm::new().map_err(Error::OpenKvm)?;
 
@@ -557,6 +578,28 @@ impl Vm {
 
                 // KVM_EXIT_INTR: same meaning as EINTR above.
                 VcpuExit::Intr => ExitAction::Continue,
+
+                // KVM_EXIT_MMIO to an address a device claims (M6). An
+                // unclaimed address falls through to the C5 diagnostic below.
+                VcpuExit::MmioRead(addr, data) => {
+                    let len = data.len();
+                    match handler.mmio_read(addr, data) {
+                        Some(action) => action,
+                        None => {
+                            let reason = format!("KVM_EXIT_MMIO read at 0x{addr:x} ({len} bytes): no device there");
+                            let diag = ExitDiagnostic::capture(&self.vcpu, &self.memory, reason, self.exit_count);
+                            return Err(Error::UnhandledExit(Box::new(diag)));
+                        }
+                    }
+                }
+                VcpuExit::MmioWrite(addr, data) => match handler.mmio_write(addr, data) {
+                    Some(action) => action,
+                    None => {
+                        let reason = format!("KVM_EXIT_MMIO write at 0x{addr:x} ({} bytes): no device there", data.len());
+                        let diag = ExitDiagnostic::capture(&self.vcpu, &self.memory, reason, self.exit_count);
+                        return Err(Error::UnhandledExit(Box::new(diag)));
+                    }
+                },
 
                 // Everything else is unhandled. FR-1.6 / C5: dump state and fail.
                 // KVM_EXIT_SHUTDOWN is how a triple fault surfaces; FAIL_ENTRY means

@@ -15,6 +15,10 @@
 //!
 //! Set `TINYVMM_TRACE_IO=1` to log every access to a port nothing emulates.
 //!
+//! MMIO (M6): the generation-ID device's page at [`GENID_MMIO_BASE`]. Any
+//! other MMIO address is left unhandled, so the run loop stops with the C5
+//! diagnostic.
+//!
 //! Snapshot trigger (M3): a [`MarkerWatch`] around the console output raises a
 //! flag when the guest prints a chosen marker, and a bus built with
 //! [`PcBus::with_snapshot_request`] turns that flag into
@@ -25,6 +29,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use devices::genid::{GenIdDevice, REGION_SIZE as GENID_REGION_SIZE};
 use devices::serial::{Serial, PORT_COUNT};
 
 use crate::vm::{ExitAction, ExitHandler, StopReason};
@@ -37,6 +42,11 @@ pub const COM1_GSI: u32 = 4;
 /// command that resets the CPU (Intel 8042 command set; Linux's reboot.c).
 pub const I8042_COMMAND_PORT: u16 = 0x64;
 pub const I8042_CMD_RESET_CPU: u8 = 0xfe;
+
+/// Guest-physical base of the generation-ID device: the first page of the MMIO
+/// gap (`boot::MMIO_GAP_START`). Guest code finds it here
+/// (`guest/include/genid.h`, `GENID_MMIO_BASE`); keep the two in step.
+pub const GENID_MMIO_BASE: u64 = crate::boot::MMIO_GAP_START;
 
 /// Snapshot marker printed by the initramfs helper `/bin/snapshot-now`.
 pub const DEFAULT_SNAPSHOT_MARKER: &str = "TINYVMM:SNAPSHOT-NOW";
@@ -84,11 +94,24 @@ pub struct PcBus<W: Write> {
     serial: Arc<Mutex<Serial<W>>>,
     trace_unknown: bool,
     snapshot_request: Option<Arc<AtomicBool>>,
+    genid: Option<GenIdDevice>,
 }
 
 impl<W: Write> PcBus<W> {
     pub fn new(serial: Arc<Mutex<Serial<W>>>) -> Self {
-        PcBus { serial, trace_unknown: std::env::var_os("TINYVMM_TRACE_IO").is_some(), snapshot_request: None }
+        PcBus { serial, trace_unknown: std::env::var_os("TINYVMM_TRACE_IO").is_some(), snapshot_request: None, genid: None }
+    }
+
+    /// Map the generation-ID device at [`GENID_MMIO_BASE`].
+    pub fn with_genid(mut self, device: GenIdDevice) -> Self {
+        self.genid = Some(device);
+        self
+    }
+
+    /// Offset into the generation-ID page, if the whole access lies in it.
+    fn genid_offset(&self, addr: u64, len: usize) -> Option<u64> {
+        let offset = addr.checked_sub(GENID_MMIO_BASE)?;
+        (self.genid.is_some() && offset + len as u64 <= GENID_REGION_SIZE).then_some(offset)
     }
 
     /// Stop with [`StopReason::SnapshotRequested`] after the first exit at
@@ -134,6 +157,21 @@ impl<W: Write> ExitHandler for PcBus<W> {
             eprintln!("tinyvmm: io: out port 0x{port:04x} <- {data:02x?}");
         }
         ExitAction::Continue
+    }
+
+    fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> Option<ExitAction> {
+        let offset = self.genid_offset(addr, data.len())?;
+        self.genid.as_ref()?.read(offset, data);
+        Some(ExitAction::Continue)
+    }
+
+    fn mmio_write(&mut self, addr: u64, data: &[u8]) -> Option<ExitAction> {
+        let offset = self.genid_offset(addr, data.len())?;
+        self.genid.as_mut()?.write(offset, data);
+        if self.trace_unknown {
+            eprintln!("tinyvmm: genid: ignored write of {data:02x?} at offset 0x{offset:x} (read-only)");
+        }
+        Some(ExitAction::Continue)
     }
 }
 
@@ -197,5 +235,20 @@ mod tests {
         w.write_all(b"cyy").unwrap();
         assert!(seen.load(Ordering::Acquire));
         assert_eq!(w.inner, b"xxabcyy");
+    }
+
+    #[test]
+    fn genid_page_is_routed_and_nothing_else_is() {
+        let mut b = bus().with_genid(GenIdDevice::new(5, [0x11; 16]));
+        let mut v = [0u8; 4];
+        assert_eq!(b.mmio_read(GENID_MMIO_BASE + 4, &mut v), Some(ExitAction::Continue));
+        assert_eq!(u32::from_le_bytes(v), 5);
+        assert_eq!(b.mmio_write(GENID_MMIO_BASE + 4, &[0; 4]), Some(ExitAction::Continue));
+        // Just past the page, or straddling its end: not the device's.
+        assert_eq!(b.mmio_read(GENID_MMIO_BASE + GENID_REGION_SIZE, &mut v), None);
+        assert_eq!(b.mmio_read(GENID_MMIO_BASE + GENID_REGION_SIZE - 2, &mut v), None);
+        assert_eq!(b.mmio_read(GENID_MMIO_BASE - 4, &mut v), None);
+        // And with no device mapped, nothing is.
+        assert_eq!(bus().mmio_read(GENID_MMIO_BASE, &mut v), None);
     }
 }
