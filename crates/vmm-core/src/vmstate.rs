@@ -299,7 +299,7 @@ impl Vm {
     /// the snapshot's metadata, from which the caller restores its devices.
     pub fn restore_snapshot(path: &Path) -> Result<(Vm, Metadata, RestoreStats), Error> {
         let started = Instant::now();
-        let mut file = File::open(path).map_err(|e| Error::Snapshot(snapshot::Error::Io(e)))?;
+        let mut file = File::open(path).map_err(|source| Error::OpenSnapshot { path: path.to_owned(), source })?;
         let meta = snapshot::read_metadata(&mut file)?;
         let read = started.elapsed();
 

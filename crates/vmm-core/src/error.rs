@@ -81,6 +81,9 @@ pub enum Error {
     /// The snapshot file could not be written, read, or failed validation.
     Snapshot(snapshot::Error),
 
+    /// The snapshot file to restore could not be opened.
+    OpenSnapshot { path: std::path::PathBuf, source: std::io::Error },
+
     /// The snapshot file is well-formed but its content cannot be restored
     /// here; the string says why.
     SnapshotContent(String),
@@ -178,6 +181,7 @@ impl fmt::Display for Error {
                 "KVM_SET_MSRS accepted {accepted} of {total} saved MSRs; MSR {rejected:#x} was refused"
             ),
             Error::Snapshot(e) => write!(f, "{e}"),
+            Error::OpenSnapshot { path, source } => write!(f, "cannot open snapshot {}: {source}", path.display()),
             Error::SnapshotContent(why) => write!(f, "cannot restore this snapshot: {why}"),
             Error::MmapSnapshot(e) => write!(f, "mapping the snapshot's RAM image failed: {e}"),
             Error::SetMsrs(Some(e)) => write!(f, "KVM_SET_MSRS failed: {e}"),
@@ -219,6 +223,7 @@ impl std::error::Error for Error {
             Error::MmapGuestMemory(e) | Error::Irqfd(e) | Error::SignalSetup(e) | Error::MmapSnapshot(e) => Some(e),
             Error::VmState { source, .. } => Some(source),
             Error::Snapshot(e) => Some(e),
+            Error::OpenSnapshot { source, .. } => Some(source),
             Error::CreateIrqchip(e) | Error::CreatePit(e) | Error::Cpuid(e) | Error::Lapic(e) | Error::SetFpu(e) => Some(e),
             Error::SetMsrs(Some(e)) => Some(e),
             Error::SetMsrs(None) => None,
