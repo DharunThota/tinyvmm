@@ -1,0 +1,9 @@
+key,value
+date,2026-11-05T06:18:41Z
+git_commit,e37749f-dirty
+host_kernel,7.2.14-arch1-1
+guest_kernel,5.10.245 (scripts/fetch-guest.sh)
+runs,10
+poll_ms,10
+refresh_ms,0
+timeout_mode_ms,5
