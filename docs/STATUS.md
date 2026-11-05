@@ -1,9 +1,8 @@
 # Project status
 
-**Current milestone: M3 — acceptance test passes on branch `m3-snapshot`;
+**Current milestone: M6 — acceptance test passes on branch `m6-fork-safety`;
 awaiting verification before merge.**
-**Next milestone: M6** (in-guest fork safety: generation-ID MMIO device, guest
-agent, shim inside N clones).
+**Next milestone: M7** (readiness barrier and its cost, E4: the contribution).
 
 **Scope:** SRS v1.1 (30 Oct 2026). Build order M0 → M6L → M1 → M3 → M6 → M7.
 M2, M4 and M5 are future work. **Target: complete by 15 Nov 2026; hard deadline 30 Nov 2026.**
@@ -18,11 +17,114 @@ any system update and confirm this still matches:
 | `/dev/kvm` | openable O_RDWR unprivileged |
 | `vm.unprivileged_userfaultfd` | `1` |
 | rustc / cargo | 1.98.0 |
+| Host glibc (copied into the guest from M6) | `2.44+r50+g1848099f063e-1` (`pacman -Q glibc`) |
 | KVM API version | 12 |
 
 ---
 
-## M3 — Snapshot / restore / clone ✅ (pending merge)
+## M6 — In-guest fork safety ✅ (pending merge)
+
+**Acceptance criterion:** N clones print identical output before mitigation and
+distinct output after. Met on 4 Nov.
+
+Run it: `./scripts/forksafety.sh N` (the M6L form is now `./scripts/forksafety.sh N --userspace`).
+
+Design decisions (agreed 4 Nov):
+
+- **Guest libc:** the demonstrator is dynamic so that the shim can attach.
+  The initramfs carries this host's glibc loader and `libc.so.6`, and the agent
+  is static. SRS amended to v1.2 (FR-6.6).
+- **Crates:** `crates/genid` holds the generation state (counter + UUID, bump
+  on restore, snapshot encoding). `crates/devices/genid.rs` holds the register
+  page. `vmm-core` depends on `genid`.
+- **Shim source:** the shim reads the device directly, one MMIO exit per
+  PRNG call. The agent polls separately, every 10 ms by default.
+
+Delivered (branch `m6-fork-safety`):
+
+- **Device (FR-6.1 to FR-6.3):** one read-only page at `0xd000_0000`, the start
+  of the 32-bit MMIO gap (Firecracker's split). It holds the magic, the
+  generation counter and a 16-byte UUID. Generation 1 at boot; each restore
+  gets the saved value + 1 and a fresh UUID from `/dev/urandom`. The device is
+  announced on the kernel command line as `tinyvmm.genid=0xd0000000`, so guest
+  code never maps physical memory on a plain host. Saved in the snapshot's
+  `GENID` section. A Pc VM's RAM must end below the gap.
+- **Probe first:** BusyBox `devmem` through `/dev/mem` read the magic,
+  generation and UUID exactly before any guest code was written.
+- **Agent (FR-6.4):** `guest/agent/genid_agent.c`. On a change it writes the
+  UUID to `/dev/urandom`, then issues `RNDADDENTROPY` (128 bits credited) and
+  `RNDRESEEDCRNG`. A reseed takes about 0.1–0.5 ms. Watcher notification is
+  FR-7 (M7).
+- **Shim (FR-6.5):** M6L's descriptor path, plus the device path
+  (`guest/include/genid_mmio.h`).
+- **Demonstrator (FR-6.6):** `guest/demo/vmdemo.c`, the same workload as
+  `forkdemo` (now in `workload.h`), serving one request per line written to
+  a FIFO after each restore.
+- **Negative control:** `tinyvmm --restore … --genid-no-bump` keeps the
+  parent's generation and UUID.
+- `tinyvmm --no-hw-rng` (boot only; clones inherit it): hides RDRAND/RDSEED.
+- **Compatibility:** snapshots taken before M6 have no `GENID` section and no
+  longer restore. Raised with the user on 5 Nov.
+- `crates/vmm-core/tests/m6_fork_safety.rs`: 4 clones plus 2 controls, plus the early-restore test.
+
+What the M6 test pins down: across 4 clones, the plain application's bytes,
+UUID and nonce are identical, and the shimmed one's are all distinct. The
+pre-snapshot secret is identical everywhere, and the agent reseeded in every
+clone. In the 2 no-bump controls, the shimmed output stays identical and the
+agent never fires.
+
+Third M6 test (added 5 Nov, after the E3 investigation): a clone restored
+before its kernel CRNG is ready. The guest boots with `--no-hw-rng`, which
+hides RDRAND and RDSEED, and is snapshotted early. The test asserts that the
+CRNG was not ready at snapshot time. The agent must log a deferred reseed,
+stay alive, and complete the reseed once the CRNG is ready (forced with a
+blocking `/dev/random` read, so the test doesn't depend on idle-guest entropy
+rates). The original agent died with `RNDRESEEDCRNG: ENODATA`. Passed 5 of 5.
+
+Mutation checks, each re-run against the real guest:
+
+| Broken on purpose | Caught? |
+|---|---|
+| Agent treats ENODATA from RNDRESEEDCRNG as fatal (the original bug) | yes (loud timeout) |
+| VMM gives every clone the parent's UUID (counter still bumped) | yes |
+| VMM does not bump the generation | yes (no reseed; loud timeout) |
+| Shim reseeds from the PID instead of the UUID | yes: VM clones share PIDs, which is why PID-based fork detection (OpenSSL's) is blind to VM cloning |
+
+### Finding for E3: the kernel pool heals itself (investigated 5 Nov)
+
+The pinned 5.10.245 kernel carries the backported 5.18 `random.c` design.
+Confirmed against its source and in experiments (worktree branch
+`e3-kernel-pool-investigation`, not for merging):
+
+- Between reseeds, CRNG output is deterministic, so clones of one snapshot
+  start out **identical** at the kernel level.
+- Each read first reseeds if the seed is older than max(1 s, uptime/2) during
+  the first 120 s of uptime, or 60 s after that (`crng_has_old_seed`). A
+  reseed mixes in RDSEED/RDRAND (or the TSC) and interrupt timing, which
+  differ per clone. So **clones heal by themselves at their first reseed after
+  restore**, even with no agent. Hiding RDRAND doesn't change this.
+- The M6 snapshot was taken about 2.6 s after boot, so the window was about
+  1 s: that is why agent-less clones already differed.
+- Reproduced: force `RNDRESEEDCRNG` just before a snapshot taken about 30 s
+  after boot. Agent-less clones are then byte-identical for `getrandom()` and
+  `/dev/urandom` until the window closes; clones with the agent are distinct.
+  No VMM change needed.
+
+Consequences:
+
+- **The headline demo is unaffected.** Userspace PRNG state and secrets
+  derived before the snapshot never heal.
+- **E3's kernel rows** (getrandom, urandom, arc4random-via-getrandom) report
+  "identical within the self-heal window, distinct after", measured with the
+  setup above, recording each read's uptime. At the kernel level the agent
+  shrinks a ≤ 60 s window to one poll interval plus about 0.4 ms.
+- **SRS §1.2 needs a qualifier** for kernel-level collisions. Wording to be
+  proposed to and approved by the user; not yet changed.
+- The investigation also found the agent's ENODATA bug, fixed above.
+
+---
+
+## M3 — Snapshot / restore / clone ✅
 
 **Acceptance criterion:** a VM snapshotted mid-session resumes intact; N clones
 run concurrently. Met on 3 Nov.
@@ -174,7 +276,7 @@ Delivered (branch `m6l-fork-demo`):
   workload are kept separate; the harness stands in for the VMM, giving each
   forked child its own generation record on a fixed fd. `--no-device` is the
   negative control.
-- `scripts/forksafety.sh N`: the demo command, which exits 0 only if all three
+- `scripts/forksafety.sh N` (since M6: `--userspace`): the demo command, which exits 0 only if all three
   expectations hold.
 - `crates/genid/tests/m6l_fork_safety.rs`: 5 tests, each subprocess under a
   wall-clock timeout, with guest components built once per run.
@@ -200,7 +302,7 @@ what M6L measures; a production shim would replace the full generator state.
 ### Verification
 
 ```
-$ ./scripts/forksafety.sh 4     # PASS: 1/4 distinct without shim, 4/4 with, 1/4 with no record
+$ ./scripts/forksafety.sh 4 --userspace     # PASS: 1/4 distinct without shim, 4/4 with, 1/4 with no record
 $ cargo test --workspace        # 20 passed (15 M0 + 5 M6L), 0 failed
 $ cargo clippy --workspace --all-targets -- -D warnings   # clean
 ```

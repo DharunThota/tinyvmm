@@ -32,6 +32,9 @@
 //!   0x0010_0000  high RAM begins
 //!   0x0100_0000  kernel, at the physical addresses in its ELF headers
 //!   top of RAM   initramfs, page-aligned
+//!   0xd000_0000  MMIO gap begins; RAM must end below it (M6)
+//!   0xd000_0000  generation-ID device, one page (`pc::GENID_MMIO_BASE`)
+//!   0xfec0_0000  IOAPIC, 0xfee0_0000 LAPIC (in-kernel, KVM handles them)
 //! ```
 //!
 //! The low-memory addresses are Firecracker's (`arch/src/x86_64/layout.rs`),
@@ -71,6 +74,13 @@ pub const CMDLINE_MAX: usize = 2048;
 pub const EBDA_START: u64 = 0x9_fc00;
 /// Start of "high" memory. Kernel segments must load at or above this.
 pub const HIMEM_START: u64 = 0x10_0000;
+
+/// Start of the 32-bit MMIO gap: the top 768 MiB below 4 GiB, which holds no
+/// RAM so devices can sit there. Same split as Firecracker
+/// (`arch/src/x86_64/layout.rs`, `MMIO_MEM_START` = 4 GiB - 768 MiB). The
+/// IOAPIC (0xfec0_0000) and LAPIC (0xfee0_0000) are at their architectural
+/// addresses inside it. tinyvmm has one RAM region, so RAM must end here.
+pub const MMIO_GAP_START: u64 = 0xd000_0000;
 
 /// GDT selectors the 64-bit boot protocol requires (boot.rst): index 2 and 3.
 pub const BOOT_CS: u16 = 0x10;

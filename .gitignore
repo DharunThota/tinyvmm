@@ -29,3 +29,6 @@ docs/presentation/latex/*.synctex.gz
 # Guest-side build output (rebuild with make -C guest)
 /guest/build/
 /guest/cache/
+
+# Claude Code agent worktrees (local only)
+.claude/worktrees/

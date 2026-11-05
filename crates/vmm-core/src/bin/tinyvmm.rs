@@ -2,10 +2,11 @@
 //! snapshot it, and restore clones of it (M3).
 //!
 //! ```text
-//! tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [boot and run options]
+//! tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--no-hw-rng] [run options]
 //! tinyvmm --restore SNAPSHOT [run options]
 //!
 //! run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]
+//! restore-only: [--genid-no-bump]   (negative control, see below)
 //! ```
 //!
 //! The guest's serial console (COM1) is wired to stdout, and stdin is fed to it.
@@ -16,6 +17,16 @@
 //! tinyvmm stops the vCPU, writes a snapshot to PATH, and exits. With
 //! `--restore`, it resumes that snapshot; guest RAM is the snapshot file
 //! mapped copy-on-write, so any number of clones can run from one file.
+//!
+//! The guest sees a generation-ID device at 0xd000_0000 (M6): generation 1 at
+//! boot, and on every restore the snapshot's generation + 1 with a fresh
+//! UUID from the host CSPRNG (SRS FR-6.2, FR-6.3). `--genid-no-bump` breaks
+//! that on purpose: the clone keeps its parent's generation and UUID, so a
+//! test can show that in-guest mitigations react to the generation signal
+//! and to nothing else. Never use it for anything but that control.
+//!
+//! `--no-hw-rng` hides RDRAND and RDSEED from the guest (clones inherit it),
+//! for a guest whose kernel CRNG initializes late, as on hosts without them.
 //!
 //! Exit status: 0 when the guest resets itself (`reboot -f`, or after a panic
 //! with `panic=1`; check the log for "Kernel panic") or a snapshot was written,
@@ -29,14 +40,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use devices::genid::GenIdDevice;
 use devices::serial::{Serial, SerialState};
+use genid::Generation;
 use snapshot::{Section, Tag};
 use vmm_core::boot::DEFAULT_CMDLINE;
-use vmm_core::pc::{MarkerWatch, PcBus, COM1_GSI, DEFAULT_SNAPSHOT_MARKER};
+use vmm_core::pc::{MarkerWatch, PcBus, COM1_GSI, DEFAULT_SNAPSHOT_MARKER, GENID_MMIO_BASE};
 use vmm_core::{Platform, RunPolicy, StopReason, Vm, VmConfig};
 
-/// Snapshot section holding the COM1 UART state (SRS FR-4.3).
+/// Snapshot sections for device state (SRS FR-4.3): the COM1 UART, and the
+/// generation the snapshotted VM was running as.
 const TAG_UART: Tag = Tag::new("UART");
+const TAG_GENID: Tag = Tag::new("GENID");
 
 const DEFAULT_MEM_MIB: usize = 256; // SRS FR-1.2
 
@@ -49,13 +64,16 @@ struct Args {
     snapshot: Option<PathBuf>,
     snapshot_on: String,
     restore: Option<PathBuf>,
+    genid_no_bump: bool,
+    no_hw_rng: bool,
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [run options]\n\
+        "usage: tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--no-hw-rng] [run options]\n\
          \x20      tinyvmm --restore SNAPSHOT [run options]\n\
          run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]\n\
+         restore-only: [--genid-no-bump]  (negative control: keep the parent's generation)\n\
          defaults: --mem {DEFAULT_MEM_MIB}, --cmdline \"{DEFAULT_CMDLINE}\",\n\
          \x20         --snapshot-on {DEFAULT_SNAPSHOT_MARKER}, no timeout"
     );
@@ -72,6 +90,8 @@ fn parse_args() -> Result<Args, String> {
         snapshot: None,
         snapshot_on: DEFAULT_SNAPSHOT_MARKER.to_string(),
         restore: None,
+        genid_no_bump: false,
+        no_hw_rng: false,
     };
     let mut boot_flag_given = false;
     let mut it = std::env::args().skip(1);
@@ -103,6 +123,11 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--restore" => args.restore = Some(value()?.into()),
+            "--genid-no-bump" => args.genid_no_bump = true,
+            "--no-hw-rng" => {
+                args.no_hw_rng = true;
+                boot_flag_given = true;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -111,9 +136,14 @@ fn parse_args() -> Result<Args, String> {
         (Some(_), Some(_)) => return Err("--kernel and --restore are mutually exclusive".into()),
         // RAM size, kernel, initramfs and command line all come from the snapshot.
         (None, Some(_)) if boot_flag_given => {
-            return Err("--initrd, --mem and --cmdline only apply when booting with --kernel".into())
+            return Err("--initrd, --mem, --cmdline and --no-hw-rng only apply when booting with --kernel \
+                        (a restore inherits them from the snapshot)"
+                .into())
         }
         _ => {}
+    }
+    if args.genid_no_bump && args.restore.is_none() {
+        return Err("--genid-no-bump only applies with --restore".into());
     }
     Ok(args)
 }
@@ -145,12 +175,21 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
-    let (mut vm, uart_state) = match (&args.kernel, &args.restore) {
-        (Some(kernel), _) => (boot(&args, kernel)?, None),
+    let (mut vm, uart_state, generation) = match (&args.kernel, &args.restore) {
+        (Some(kernel), _) => (boot(&args, kernel)?, None, Generation::boot()?),
         (None, Some(path)) => {
             let (vm, meta, stats) = Vm::restore_snapshot(path)?;
             let uart = meta.require(TAG_UART)?;
             let uart = SerialState::from_bytes(uart).map_err(|why| format!("snapshot UART section: {why}"))?;
+            // FR-6.2: this copy is a new generation, with its own UUID -
+            // unless the negative control asks for the parent's.
+            let parent = Generation::from_bytes(meta.require(TAG_GENID)?)?;
+            let generation = if args.genid_no_bump {
+                eprintln!("tinyvmm: --genid-no-bump: NEGATIVE CONTROL, keeping the parent's generation and UUID");
+                parent
+            } else {
+                parent.after_restore()?
+            };
             eprintln!(
                 "tinyvmm: restored {} ({} MiB RAM, copy-on-write) in {:.2} ms (metadata {:.2} ms, KVM state {:.2} ms)",
                 path.display(),
@@ -159,10 +198,12 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
                 stats.read.as_secs_f64() * 1e3,
                 stats.install.as_secs_f64() * 1e3,
             );
-            (vm, Some(uart))
+            eprintln!("tinyvmm: generation {} -> {}", parent.counter, generation.counter);
+            (vm, Some(uart), generation)
         }
         (None, None) => unreachable!("parse_args requires one of them"),
     };
+    eprintln!("tinyvmm: generation {} uuid {}", generation.counter, hex(&generation.uuid));
 
     // COM1: output to our stdout (watched for the snapshot marker), interrupts
     // on IRQ 4.
@@ -196,7 +237,7 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
         }
     })?;
 
-    let mut bus = PcBus::new(Arc::clone(&serial));
+    let mut bus = PcBus::new(Arc::clone(&serial)).with_genid(GenIdDevice::new(generation.counter, generation.uuid));
     if args.snapshot.is_some() {
         bus = bus.with_snapshot_request(marker_seen);
     }
@@ -211,7 +252,11 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
     if stats.stop_reason == StopReason::SnapshotRequested {
         let path = args.snapshot.as_ref().expect("only requested when --snapshot was given");
         let uart = serial.lock().unwrap().state();
-        let saved = vm.save_snapshot(path, vec![Section { tag: TAG_UART, data: uart.to_bytes() }])?;
+        let devices = vec![
+            Section { tag: TAG_UART, data: uart.to_bytes() },
+            Section { tag: TAG_GENID, data: generation.to_bytes() },
+        ];
+        let saved = vm.save_snapshot(path, devices)?;
         eprintln!(
             "tinyvmm: snapshot written to {} ({} MiB RAM, {} MSRs; capture {:.2} ms, write {:.0} ms)",
             path.display(),
@@ -236,7 +281,15 @@ fn boot(args: &Args, kernel_path: &str) -> Result<Vm, Box<dyn std::error::Error>
         ram_size: args.mem_mib << 20,
         platform: Platform::Pc,
     })?;
-    let loaded = vm.setup_linux_boot(&kernel, initrd.as_deref(), &args.cmdline)?;
+    if args.no_hw_rng {
+        vm.hide_hw_rng()?;
+        eprintln!("tinyvmm: --no-hw-rng: RDRAND and RDSEED hidden from the guest");
+    }
+    // Announce the generation-ID device to the guest, the way virtio-mmio
+    // devices are announced: guest code maps it only if this is present
+    // (guest/include/genid_mmio.h).
+    let cmdline = format!("{} tinyvmm.genid=0x{GENID_MMIO_BASE:x}", args.cmdline);
+    let loaded = vm.setup_linux_boot(&kernel, initrd.as_deref(), &cmdline)?;
     eprintln!(
         "tinyvmm: {} MiB RAM, kernel entry 0x{:x}, initramfs {} bytes",
         args.mem_mib,
@@ -244,4 +297,8 @@ fn boot(args: &Args, kernel_path: &str) -> Result<Vm, Box<dyn std::error::Error>
         initrd.as_ref().map_or(0, Vec::len)
     );
     Ok(vm)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

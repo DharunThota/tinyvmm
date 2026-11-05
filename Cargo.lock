@@ -62,6 +62,7 @@ name = "vmm-core"
 version = "0.1.0"
 dependencies = [
  "devices",
+ "genid",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",

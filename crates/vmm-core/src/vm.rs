@@ -128,12 +128,24 @@ pub enum ExitAction {
 }
 
 /// Device emulation behind the run loop: everything the guest reaches through
-/// I/O ports. MMIO is not routed yet; an MMIO exit is reported as unhandled.
+/// I/O ports, and MMIO from M6.
 pub trait ExitHandler {
     /// The guest executed `IN`. Fill `data` with what the port returns.
     fn io_in(&mut self, port: u16, data: &mut [u8]) -> ExitAction;
     /// The guest executed `OUT` of `data` to `port`.
     fn io_out(&mut self, port: u16, data: &[u8]) -> ExitAction;
+
+    /// The guest read `data.len()` bytes of guest-physical `addr`, which no
+    /// memory slot backs. Return `None` if no device lives there: the loop
+    /// then stops with the C5 diagnostic, because a guest touching an address
+    /// nothing emulates is a bug to see, not a value to make up.
+    fn mmio_read(&mut self, _addr: u64, _data: &mut [u8]) -> Option<ExitAction> {
+        None
+    }
+    /// The guest wrote `data` to guest-physical `addr`. `None` as above.
+    fn mmio_write(&mut self, _addr: u64, _data: &[u8]) -> Option<ExitAction> {
+        None
+    }
 }
 
 /// What a run produced, whatever the platform.
@@ -253,6 +265,15 @@ impl Vm {
     /// fresh boot ([`Vm::with_config`]) and a snapshot restore, which installs
     /// saved vCPU state instead (see `vmstate.rs`).
     pub(crate) fn create(platform: Platform, mut memory: GuestMemory) -> Result<Self, Error> {
+        if platform == Platform::Pc {
+            // A slot over the MMIO gap would swallow device accesses: KVM
+            // serves them from RAM and the device never sees an exit.
+            let ram_end = memory.guest_phys_addr() + memory.size() as u64;
+            if ram_end > boot::MMIO_GAP_START {
+                return Err(Error::RamOverlapsMmioGap { ram_end, gap_start: boot::MMIO_GAP_START });
+            }
+        }
+
         // FR-1.1: open /dev/kvm. Opened O_RDWR|O_CLOEXEC by kvm-ioctls.
         let kvm = Kvm::new().map_err(Error::OpenKvm)?;
 
@@ -360,6 +381,32 @@ impl Vm {
             return Err(Error::SetMsrs(None));
         }
         Ok(())
+    }
+
+    /// Hide the hardware random-number instructions, RDRAND and RDSEED, from
+    /// the guest's CPUID, as on a host or cloud that does not expose them.
+    /// Call before the first run. A snapshot saves the CPUID, so clones
+    /// restored from it inherit this.
+    ///
+    /// Used to reproduce a guest whose kernel CRNG initializes late, from
+    /// interrupt and timer entropy only (M6 agent test; a "no hardware RNG"
+    /// configuration for E3). CPUID.01H:ECX bit 30 is RDRAND and
+    /// CPUID.(EAX=07H,ECX=0):EBX bit 18 is RDSEED (SDM Vol. 2A, CPUID,
+    /// Tables 3-10 and 3-8).
+    pub fn hide_hw_rng(&self) -> Result<(), Error> {
+        const CPUID_1_ECX_RDRAND: u32 = 1 << 30;
+        const CPUID_7_EBX_RDSEED: u32 = 1 << 18;
+        let mut cpuid = self.vcpu.get_cpuid2(KVM_MAX_CPUID_ENTRIES).map_err(Error::Cpuid)?;
+        for entry in cpuid.as_mut_slice() {
+            match (entry.function, entry.index) {
+                (0x1, _) => entry.ecx &= !CPUID_1_ECX_RDRAND,
+                (0x7, 0) => entry.ebx &= !CPUID_7_EBX_RDSEED,
+                _ => {}
+            }
+        }
+        // KVM accepts a new CPUID until the vCPU first runs (api.rst,
+        // KVM_SET_CPUID2: changing it after KVM_RUN is rejected).
+        self.vcpu.set_cpuid2(&cpuid).map_err(Error::Cpuid)
     }
 
     /// Guest RAM, for loading code and inspecting results.
@@ -557,6 +604,28 @@ impl Vm {
 
                 // KVM_EXIT_INTR: same meaning as EINTR above.
                 VcpuExit::Intr => ExitAction::Continue,
+
+                // KVM_EXIT_MMIO to an address a device claims (M6). An
+                // unclaimed address falls through to the C5 diagnostic below.
+                VcpuExit::MmioRead(addr, data) => {
+                    let len = data.len();
+                    match handler.mmio_read(addr, data) {
+                        Some(action) => action,
+                        None => {
+                            let reason = format!("KVM_EXIT_MMIO read at 0x{addr:x} ({len} bytes): no device there");
+                            let diag = ExitDiagnostic::capture(&self.vcpu, &self.memory, reason, self.exit_count);
+                            return Err(Error::UnhandledExit(Box::new(diag)));
+                        }
+                    }
+                }
+                VcpuExit::MmioWrite(addr, data) => match handler.mmio_write(addr, data) {
+                    Some(action) => action,
+                    None => {
+                        let reason = format!("KVM_EXIT_MMIO write at 0x{addr:x} ({} bytes): no device there", data.len());
+                        let diag = ExitDiagnostic::capture(&self.vcpu, &self.memory, reason, self.exit_count);
+                        return Err(Error::UnhandledExit(Box::new(diag)));
+                    }
+                },
 
                 // Everything else is unhandled. FR-1.6 / C5: dump state and fail.
                 // KVM_EXIT_SHUTDOWN is how a triple fault surfaces; FAIL_ENTRY means

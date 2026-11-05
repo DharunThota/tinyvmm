@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "genid.h"
+#include "workload.h"
 
 #define MAX_CLONES 64
 
@@ -47,57 +48,14 @@ static void die(const char *what)
 
 /* ------------------------------------------------------------- WORKLOAD -- */
 
-static uint8_t presecret[8];   /* derived once, before any clone exists */
+/* The application itself lives in workload.h, shared with vmdemo. */
 
-static void workload_init(void)
+static void serve_clone(int clone)
 {
-    unsigned int seed;
+    char prefix[64], line[256];
 
-    /* Seed from real entropy, once, like a real application would. */
-    if (getrandom(&seed, sizeof seed, 0) != (ssize_t)sizeof seed)
-        die("getrandom");
-    srandom(seed);
-
-    for (size_t i = 0; i < sizeof presecret; i++)
-        presecret[i] = (uint8_t)(random() & 0xff);
-}
-
-static void draw(uint8_t *out, size_t n)
-{
-    for (size_t i = 0; i < n; i++)
-        out[i] = (uint8_t)(random() & 0xff);
-}
-
-static void hex(char *dst, const uint8_t *src, size_t n)
-{
-    for (size_t i = 0; i < n; i++)
-        sprintf(dst + 2 * i, "%02x", src[i]);
-}
-
-/* Serve one "request" and print what it drew. */
-static void workload_serve(int clone)
-{
-    uint8_t bytes[8], u[16], nonce[16];
-    char hb[2 * sizeof bytes + 1], hn[2 * sizeof nonce + 1], hp[2 * sizeof presecret + 1];
-    char uuid[37], line[256];
-
-    draw(bytes, sizeof bytes);
-    draw(u, sizeof u);
-    u[6] = (u[6] & 0x0f) | 0x40;           /* RFC 9562 version 4 */
-    u[8] = (u[8] & 0x3f) | 0x80;           /* RFC 9562 variant  */
-    draw(nonce, sizeof nonce);             /* stands in for a TLS client random */
-
-    hex(hb, bytes, sizeof bytes);
-    hex(hn, nonce, sizeof nonce);
-    hex(hp, presecret, sizeof presecret);
-    snprintf(uuid, sizeof uuid,
-             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-             u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
-             u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
-
-    int len = snprintf(line, sizeof line,
-                       "clone=%d pid=%d bytes=%s uuid=%s nonce=%s presecret=%s\n",
-                       clone, (int)getpid(), hb, uuid, hn, hp);
+    snprintf(prefix, sizeof prefix, "clone=%d pid=%d", clone, (int)getpid());
+    int len = workload_serve(line, sizeof line, prefix);
     if (write(STDOUT_FILENO, line, (size_t)len) != len)
         die("write");
 }
@@ -171,7 +129,7 @@ int main(int argc, char **argv)
                 install_record(fd);
                 close(fd);
             }
-            workload_serve(i);
+            serve_clone(i);
             _exit(0);
         }
         if (with_device)
