@@ -59,6 +59,15 @@ start() {
     slot=$((slot + 1))
 }
 
+# start_clone NAME SNAPSHOT [ARGS...]: start NAME restored from SNAPSHOT, with
+# its barrier ready lines (--ready-fd) going to $work/NAME.ready.
+start_clone() {
+    local name="$1" snap="$2"; shift 2
+    rm -f "$work/$name.ready"
+    : > "$work/$name.ready"
+    start "$name" --restore "$snap" --ready-fd 3 "$@" 3>"$work/$name.ready"
+}
+
 # send SLOT LINE: type LINE into that guest's console.
 send() { local fd=$((10 + $1)); printf '%s\n' "$2" >&"$fd"; }
 
