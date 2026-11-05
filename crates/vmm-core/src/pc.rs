@@ -29,7 +29,9 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use devices::genid::{GenIdDevice, REGION_SIZE as GENID_REGION_SIZE};
+use devices::genid::{decode_barrier_write, encode_registration, BarrierWrite, GenIdDevice, REGION_SIZE as GENID_REGION_SIZE};
+
+use crate::barrier::BarrierHandle;
 use devices::serial::{Serial, PORT_COUNT};
 
 use crate::vm::{ExitAction, ExitHandler, StopReason};
@@ -47,6 +49,13 @@ pub const I8042_CMD_RESET_CPU: u8 = 0xfe;
 /// gap (`boot::MMIO_GAP_START`). Guest code finds it here
 /// (`guest/include/genid.h`, `GENID_MMIO_BASE`); keep the two in step.
 pub const GENID_MMIO_BASE: u64 = crate::boot::MMIO_GAP_START;
+
+/// The readiness-barrier port (M7; protocol in `devices::genid`,
+/// `guest/include/genid_barrier.h`). Chosen because a traced boot of the
+/// pinned guest touches no unemulated port except 0x60/0x64 (i8042) and 0x87
+/// (DMA page register, used for I/O delays), so nothing the kernel does can
+/// be mistaken for a watcher. One 32-bit port.
+pub const BARRIER_PORT: u16 = 0x0f40;
 
 /// Snapshot marker printed by the initramfs helper `/bin/snapshot-now`.
 pub const DEFAULT_SNAPSHOT_MARKER: &str = "TINYVMM:SNAPSHOT-NOW";
@@ -95,16 +104,23 @@ pub struct PcBus<W: Write> {
     trace_unknown: bool,
     snapshot_request: Option<Arc<AtomicBool>>,
     genid: Option<GenIdDevice>,
+    barrier: Option<BarrierHandle>,
 }
 
 impl<W: Write> PcBus<W> {
     pub fn new(serial: Arc<Mutex<Serial<W>>>) -> Self {
-        PcBus { serial, trace_unknown: std::env::var_os("TINYVMM_TRACE_IO").is_some(), snapshot_request: None, genid: None }
+        PcBus { serial, trace_unknown: std::env::var_os("TINYVMM_TRACE_IO").is_some(), snapshot_request: None, genid: None, barrier: None }
     }
 
     /// Map the generation-ID device at [`GENID_MMIO_BASE`].
     pub fn with_genid(mut self, device: GenIdDevice) -> Self {
         self.genid = Some(device);
+        self
+    }
+
+    /// Serve the barrier port at [`BARRIER_PORT`] from `handle`.
+    pub fn with_barrier(mut self, handle: BarrierHandle) -> Self {
+        self.barrier = Some(handle);
         self
     }
 
@@ -132,6 +148,13 @@ impl<W: Write> PcBus<W> {
 
 impl<W: Write> ExitHandler for PcBus<W> {
     fn io_in(&mut self, port: u16, data: &mut [u8]) -> ExitAction {
+        if port == BARRIER_PORT {
+            if let (Some(barrier), 4) = (&self.barrier, data.len()) {
+                // inl: register a watcher; the id is the value read.
+                data.copy_from_slice(&encode_registration(barrier.register()).to_le_bytes());
+                return ExitAction::Continue;
+            }
+        }
         match Self::com1_offset(port) {
             // The UART's registers are all one byte wide.
             Some(offset) if data.len() == 1 => data[0] = self.serial.lock().unwrap().read(offset),
@@ -150,6 +173,11 @@ impl<W: Write> ExitHandler for PcBus<W> {
             self.serial.lock().unwrap().write(offset, *byte);
             if self.snapshot_requested() {
                 return ExitAction::Stop(StopReason::SnapshotRequested);
+            }
+        } else if let (BARRIER_PORT, Some(barrier), Ok(bytes)) = (port, &self.barrier, <[u8; 4]>::try_from(data)) {
+            match decode_barrier_write(u32::from_le_bytes(bytes)) {
+                BarrierWrite::Acknowledge { id, generation_low24 } => barrier.acknowledge(id, generation_low24),
+                BarrierWrite::Deregister { id } => barrier.deregister(id),
             }
         } else if port == I8042_COMMAND_PORT && data.first() == Some(&I8042_CMD_RESET_CPU) {
             return ExitAction::Stop(StopReason::GuestReset);

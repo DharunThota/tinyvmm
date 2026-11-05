@@ -6,7 +6,7 @@
 //! tinyvmm --restore SNAPSHOT [run options]
 //!
 //! run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]
-//! restore-only: [--genid-no-bump]   (negative control, see below)
+//! restore-only: [--barrier off|strict|timeout:MS] [--ready-fd N] [--genid-no-bump]
 //! ```
 //!
 //! The guest's serial console (COM1) is wired to stdout, and stdin is fed to it.
@@ -25,6 +25,14 @@
 //! test can show that in-guest mitigations react to the generation signal
 //! and to nothing else. Never use it for anything but that control.
 //!
+//! Readiness barrier (M7, SRS FR-7): watchers in the guest register with the
+//! VMM and acknowledge each new generation through I/O port 0x0f40. After a
+//! restore, `--barrier` decides when the clone is reported **ready**: `off`
+//! (default, at resume), `strict` (once every watcher in the snapshot has
+//! acknowledged), or `timeout:MS` (that, or MS after resume). The ready line
+//! and an "acknowledged" line with the residual unsafe window go to file
+//! descriptor `--ready-fd N` (opened by the caller), or to stderr.
+//!
 //! `--no-hw-rng` hides RDRAND and RDSEED from the guest (clones inherit it),
 //! for a guest whose kernel CRNG initializes late, as on hosts without them.
 //!
@@ -38,14 +46,17 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::fs::File;
+use std::os::fd::FromRawFd;
+use std::time::{Duration, Instant};
 
 use devices::genid::GenIdDevice;
 use devices::serial::{Serial, SerialState};
-use genid::Generation;
+use genid::{Barrier, DeviceState, Generation, Mode, Registry};
+use vmm_core::barrier::{self, BarrierRuntime};
 use snapshot::{Section, Tag};
 use vmm_core::boot::DEFAULT_CMDLINE;
-use vmm_core::pc::{MarkerWatch, PcBus, COM1_GSI, DEFAULT_SNAPSHOT_MARKER, GENID_MMIO_BASE};
+use vmm_core::pc::{MarkerWatch, PcBus, BARRIER_PORT, COM1_GSI, DEFAULT_SNAPSHOT_MARKER, GENID_MMIO_BASE};
 use vmm_core::{Platform, RunPolicy, StopReason, Vm, VmConfig};
 
 /// Snapshot sections for device state (SRS FR-4.3): the COM1 UART, and the
@@ -66,6 +77,8 @@ struct Args {
     restore: Option<PathBuf>,
     genid_no_bump: bool,
     no_hw_rng: bool,
+    barrier: Mode,
+    ready_fd: Option<i32>,
 }
 
 fn usage() -> ExitCode {
@@ -73,7 +86,8 @@ fn usage() -> ExitCode {
         "usage: tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--no-hw-rng] [run options]\n\
          \x20      tinyvmm --restore SNAPSHOT [run options]\n\
          run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]\n\
-         restore-only: [--genid-no-bump]  (negative control: keep the parent's generation)\n\
+         restore-only: [--barrier off|strict|timeout:MS] [--ready-fd N]\n\
+         \x20             [--genid-no-bump]  (negative control: keep the parent's generation)\n\
          defaults: --mem {DEFAULT_MEM_MIB}, --cmdline \"{DEFAULT_CMDLINE}\",\n\
          \x20         --snapshot-on {DEFAULT_SNAPSHOT_MARKER}, no timeout"
     );
@@ -92,7 +106,10 @@ fn parse_args() -> Result<Args, String> {
         restore: None,
         genid_no_bump: false,
         no_hw_rng: false,
+        barrier: Mode::Disabled,
+        ready_fd: None,
     };
+    let mut restore_flag_given = false;
     let mut boot_flag_given = false;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -123,7 +140,22 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--restore" => args.restore = Some(value()?.into()),
-            "--genid-no-bump" => args.genid_no_bump = true,
+            "--genid-no-bump" => {
+                args.genid_no_bump = true;
+                restore_flag_given = true;
+            }
+            "--barrier" => {
+                args.barrier = value()?.parse()?;
+                restore_flag_given = true;
+            }
+            "--ready-fd" => {
+                let fd: i32 = value()?.parse().map_err(|_| "--ready-fd takes a file descriptor number")?;
+                if fd <= 2 {
+                    return Err("--ready-fd must not be stdin, stdout or stderr (0-2)".into());
+                }
+                args.ready_fd = Some(fd);
+                restore_flag_given = true;
+            }
             "--no-hw-rng" => {
                 args.no_hw_rng = true;
                 boot_flag_given = true;
@@ -142,8 +174,8 @@ fn parse_args() -> Result<Args, String> {
         }
         _ => {}
     }
-    if args.genid_no_bump && args.restore.is_none() {
-        return Err("--genid-no-bump only applies with --restore".into());
+    if restore_flag_given && args.restore.is_none() {
+        return Err("--genid-no-bump, --barrier and --ready-fd only apply with --restore".into());
     }
     Ok(args)
 }
@@ -175,15 +207,17 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
-    let (mut vm, uart_state, generation) = match (&args.kernel, &args.restore) {
-        (Some(kernel), _) => (boot(&args, kernel)?, None, Generation::boot()?),
+    // `restored` is how long the restore took, for the barrier's report.
+    let (mut vm, uart_state, generation, registry, restored) = match (&args.kernel, &args.restore) {
+        (Some(kernel), _) => (boot(&args, kernel)?, None, Generation::boot()?, Registry::default(), None),
         (None, Some(path)) => {
             let (vm, meta, stats) = Vm::restore_snapshot(path)?;
             let uart = meta.require(TAG_UART)?;
             let uart = SerialState::from_bytes(uart).map_err(|why| format!("snapshot UART section: {why}"))?;
             // FR-6.2: this copy is a new generation, with its own UUID -
             // unless the negative control asks for the parent's.
-            let parent = Generation::from_bytes(meta.require(TAG_GENID)?)?;
+            let saved = DeviceState::from_bytes(meta.require(TAG_GENID)?)?;
+            let parent = saved.generation;
             let generation = if args.genid_no_bump {
                 eprintln!("tinyvmm: --genid-no-bump: NEGATIVE CONTROL, keeping the parent's generation and UUID");
                 parent
@@ -198,8 +232,13 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
                 stats.read.as_secs_f64() * 1e3,
                 stats.install.as_secs_f64() * 1e3,
             );
-            eprintln!("tinyvmm: generation {} -> {}", parent.counter, generation.counter);
-            (vm, Some(uart), generation)
+            eprintln!(
+                "tinyvmm: generation {} -> {}, {} watcher(s) registered in the snapshot",
+                parent.counter,
+                generation.counter,
+                saved.registry.len()
+            );
+            (vm, Some(uart), generation, saved.registry, Some(stats.read + stats.install))
         }
         (None, None) => unreachable!("parse_args requires one of them"),
     };
@@ -241,8 +280,31 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
     if args.snapshot.is_some() {
         bus = bus.with_snapshot_request(marker_seen);
     }
+    // The barrier. After a restore it gates the ready signal; after a boot
+    // there is nothing to gate, but watchers still register so that a
+    // snapshot records them.
+    let ready_sink: Box<dyn io::Write + Send> = match args.ready_fd {
+        Some(fd) => Box::new(open_ready_fd(fd)?),
+        None => Box::new(io::stderr()),
+    };
+    let (barrier_state, report) = match restored {
+        Some(_) => (Barrier::arm(args.barrier, generation.counter, registry), true),
+        None => (barrier::unarmed(generation.counter, registry), false),
+    };
+    if report {
+        eprintln!("tinyvmm: barrier {} on port 0x{BARRIER_PORT:04x}", args.barrier);
+    }
+    // FR-7.5: "resume" is now, just before the restored vCPU first runs.
+    let resume = Instant::now();
+    let (barrier_runtime, barrier_handle) =
+        BarrierRuntime::start(barrier_state, resume, restored.unwrap_or_default(), ready_sink, report)?;
+    bus = bus.with_barrier(barrier_handle.clone());
+
     let policy = RunPolicy { max_exits: None, deadline: args.timeout };
-    let stats = vm.run_with(&policy, &mut bus)?;
+    let result = vm.run_with(&policy, &mut bus);
+    // Stop the barrier thread (it writes any final report) whatever happened.
+    drop(barrier_runtime);
+    let stats = result?;
     eprintln!(
         "tinyvmm: {} exits in {:.2} s",
         stats.exit_count,
@@ -254,7 +316,10 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
         let uart = serial.lock().unwrap().state();
         let devices = vec![
             Section { tag: TAG_UART, data: uart.to_bytes() },
-            Section { tag: TAG_GENID, data: generation.to_bytes() },
+            Section {
+                tag: TAG_GENID,
+                data: DeviceState { generation, registry: barrier_handle.registry() }.to_bytes(),
+            },
         ];
         let saved = vm.save_snapshot(path, devices)?;
         eprintln!(
@@ -285,10 +350,10 @@ fn boot(args: &Args, kernel_path: &str) -> Result<Vm, Box<dyn std::error::Error>
         vm.hide_hw_rng()?;
         eprintln!("tinyvmm: --no-hw-rng: RDRAND and RDSEED hidden from the guest");
     }
-    // Announce the generation-ID device to the guest, the way virtio-mmio
-    // devices are announced: guest code maps it only if this is present
-    // (guest/include/genid_mmio.h).
-    let cmdline = format!("{} tinyvmm.genid=0x{GENID_MMIO_BASE:x}", args.cmdline);
+    // Announce the generation-ID device and the barrier port to the guest, the
+    // way virtio-mmio devices are announced: guest code touches them only if
+    // these are present (guest/include/genid_mmio.h, genid_barrier.h).
+    let cmdline = format!("{} tinyvmm.genid=0x{GENID_MMIO_BASE:x} tinyvmm.barrier=0x{BARRIER_PORT:x}", args.cmdline);
     let loaded = vm.setup_linux_boot(&kernel, initrd.as_deref(), &cmdline)?;
     eprintln!(
         "tinyvmm: {} MiB RAM, kernel entry 0x{:x}, initramfs {} bytes",
@@ -301,4 +366,17 @@ fn boot(args: &Args, kernel_path: &str) -> Result<Vm, Box<dyn std::error::Error>
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Take ownership of the caller-provided descriptor for ready lines.
+fn open_ready_fd(fd: i32) -> Result<File, String> {
+    // SAFETY: fcntl(F_GETFD) only queries the descriptor table; it checks
+    // that `fd` is open before anything takes ownership of it.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(format!("--ready-fd {fd}: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` is open (checked above) and was handed to this process
+    // for exactly this purpose; nothing else in tinyvmm opens, uses or closes
+    // descriptors above 2, so the File becomes its only owner.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }

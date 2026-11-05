@@ -8,6 +8,7 @@
 //! magic constant carries its source — `Documentation/virt/kvm/api.rst`,
 //! `Documentation/arch/x86/boot.rst`, or the Intel SDM.
 
+pub mod barrier;
 pub mod boot;
 pub mod diagnostic;
 pub mod error;
