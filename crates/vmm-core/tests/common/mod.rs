@@ -8,7 +8,9 @@
 
 #![allow(dead_code)] // each test binary uses a different subset
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -61,14 +63,49 @@ pub struct Guest {
     cursor: usize,
     stderr: Option<JoinHandle<String>>,
     started: Instant,
+    /// Lines tinyvmm wrote to `--ready-fd 3`, if spawned with one.
+    ready: Option<mpsc::Receiver<String>>,
 }
 
 impl Guest {
     /// Start `tinyvmm` with `args`, plus `--timeout`.
     pub fn spawn(name: &str, args: &[&std::ffi::OsStr]) -> Guest {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyvmm"))
-            .args(args)
-            .args(["--timeout", &VMM_TIMEOUT_SECS.to_string()])
+        Guest::spawn_inner(name, args, false)
+    }
+
+    /// As [`Guest::spawn`], plus `--ready-fd 3` connected to a pipe whose
+    /// lines [`Guest::wait_ready`] returns: the control plane's view (M7).
+    pub fn spawn_with_ready(name: &str, args: &[&std::ffi::OsStr]) -> Guest {
+        Guest::spawn_inner(name, args, true)
+    }
+
+    fn spawn_inner(name: &str, args: &[&std::ffi::OsStr], with_ready: bool) -> Guest {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinyvmm"));
+        command.args(args).args(["--timeout", &VMM_TIMEOUT_SECS.to_string()]);
+        let mut ready_read = None;
+        if with_ready {
+            let mut fds = [0; 2];
+            // SAFETY: pipe2 writes two descriptors into `fds`, which we then
+            // own; O_CLOEXEC keeps them out of every other child.
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0, "pipe2");
+            // SAFETY: both are fresh descriptors from pipe2, owned only here.
+            let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let write_fd = fds[1];
+            // SAFETY: runs in the child between fork and exec, where only
+            // async-signal-safe calls are allowed; dup2 is one. It installs
+            // the pipe's write end as fd 3, without O_CLOEXEC, for tinyvmm.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::dup2(write_fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            command.args(["--ready-fd", "3"]);
+            ready_read = Some((read, write));
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -92,6 +129,18 @@ impl Guest {
             s
         });
         let stdin = child.stdin.take();
+        let ready = ready_read.map(|(read, write)| {
+            drop(write); // the child has its copy; ours would keep the pipe open
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                for line in BufReader::new(std::fs::File::from(read)).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        });
         Guest {
             name: name.to_string(),
             child,
@@ -101,7 +150,29 @@ impl Guest {
             cursor: 0,
             stderr: Some(stderr),
             started: Instant::now(),
+            ready,
         }
+    }
+
+    /// The next line tinyvmm writes to the ready pipe, which must start with
+    /// `prefix` ("ready", "acknowledged", ...). Panics on a different line,
+    /// or after `within`.
+    pub fn wait_ready(&mut self, prefix: &str, within: Duration) -> String {
+        let rx = self.ready.as_ref().expect("spawned without spawn_with_ready");
+        match rx.recv_timeout(within) {
+            Ok(line) if line.starts_with(prefix) => line,
+            Ok(line) => panic!("[{}] expected a '{prefix}' line on the ready pipe, got: {line}", self.name),
+            Err(_) => panic!(
+                "[{}] no '{prefix}' line on the ready pipe within {within:?}; console:\n{}",
+                self.name,
+                self.console()
+            ),
+        }
+    }
+
+    /// Whether a ready-pipe line arrives within `within` (it is consumed).
+    pub fn ready_line_within(&mut self, within: Duration) -> Option<String> {
+        self.ready.as_ref().expect("spawned without spawn_with_ready").recv_timeout(within).ok()
     }
 
     /// Host time since this guest's process was started.
