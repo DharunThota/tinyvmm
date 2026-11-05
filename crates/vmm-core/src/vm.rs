@@ -337,7 +337,17 @@ impl Vm {
             match entry.function {
                 // Leaf 1, EBX bits 31:24: initial APIC ID. C1: the only vCPU is 0.
                 // (SDM Vol. 2A, CPUID, Table 3-8.)
-                0x1 => entry.ebx &= 0x00ff_ffff,
+                0x1 => {
+                    entry.ebx &= 0x00ff_ffff;
+                    // E3 INVESTIGATION ONLY: hide RDRAND (leaf 1 ECX bit 30).
+                    if std::env::var_os("TINYVMM_E3_HIDE_RDRAND").is_some() {
+                        entry.ecx &= !(1 << 30);
+                    }
+                }
+                // E3 INVESTIGATION ONLY: hide RDSEED (leaf 7.0 EBX bit 18).
+                0x7 if entry.index == 0 && std::env::var_os("TINYVMM_E3_HIDE_RDRAND").is_some() => {
+                    entry.ebx &= !(1 << 18)
+                }
                 // Leaves 0xB and 0x1F, EDX: x2APIC ID of this logical processor.
                 0xb | 0x1f => entry.edx = 0,
                 _ => {}

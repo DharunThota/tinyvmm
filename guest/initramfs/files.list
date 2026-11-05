@@ -32,3 +32,4 @@ file  /lib64/ld-linux-x86-64.so.2 build/sysroot/ld-linux-x86-64.so.2 0755 0 0
 dir   /usr        0755 0 0
 dir   /usr/lib    0755 0 0
 file  /usr/lib/libc.so.6 build/sysroot/libc.so.6 0755 0 0
+file  /bin/rngprobe    build/rngprobe    0755 0 0

@@ -19,7 +19,7 @@ initramfs: $(BUILD)/initramfs.cpio
 # loader and libc: this host's glibc, copied in (decision of 4 Nov; its
 # version is recorded in docs/STATUS.md, since Arch updates change it).
 GLIBC_DIR ?= /usr/lib
-GUEST_BINS := $(BUILD)/genid-agent $(BUILD)/vmdemo $(BUILD)/libgenidshim.so \
+GUEST_BINS := $(BUILD)/rngprobe $(BUILD)/genid-agent $(BUILD)/vmdemo $(BUILD)/libgenidshim.so \
               $(BUILD)/sysroot/ld-linux-x86-64.so.2 $(BUILD)/sysroot/libc.so.6
 
 $(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-now tools/mkcpio.py cache/busybox $(GUEST_BINS) | $(BUILD)
@@ -27,6 +27,9 @@ $(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-
 
 $(BUILD)/genid-agent: agent/genid_agent.c include/genid.h include/genid_mmio.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -static -o $@ agent/genid_agent.c
+
+$(BUILD)/rngprobe: e3/rngprobe.c | $(BUILD)
+	$(CC) $(CFLAGS) -static -o $@ e3/rngprobe.c
 
 $(BUILD)/vmdemo: demo/vmdemo.c demo/workload.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -o $@ demo/vmdemo.c
