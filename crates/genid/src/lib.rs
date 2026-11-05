@@ -1,5 +1,5 @@
-//! Generation counter (SRS FR-6.1 to FR-6.3); from M7, the watcher registry
-//! and readiness barrier (FR-7).
+//! Generation counter (SRS FR-6.1 to FR-6.3), and the watcher registry and
+//! readiness barrier (FR-7, module [`barrier`]).
 //!
 //! A [`Generation`] names one copy of a VM's memory. A freshly booted VM is
 //! generation 1. Every restore produces the next generation with a fresh
@@ -20,6 +20,10 @@
 
 use std::fs::File;
 use std::io::{self, Read};
+
+pub mod barrier;
+
+pub use barrier::{AckOutcome, Barrier, Event, Mode, Registry, Release, WatcherId};
 
 /// Length of the generation UUID in bytes (FR-6.1: 128 bits).
 pub const UUID_LEN: usize = 16;
@@ -124,6 +128,63 @@ impl Generation {
     }
 }
 
+/// Everything the generation-ID device carries across a snapshot (FR-4.3):
+/// the generation and the watcher registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceState {
+    pub generation: Generation,
+    pub registry: Registry,
+}
+
+/// Version 2 of the `GENID` section: version 1 (the M6 [`Generation`]
+/// encoding) followed by the registry. Version 1 still decodes, with an
+/// empty registry, so M6 snapshots keep restoring.
+const DEVICE_STATE_VERSION: u8 = 2;
+const WATCHER_ENTRY_LEN: usize = 1 + 4;
+
+impl DeviceState {
+    /// Encoding: version (2), counter (LE), UUID, watcher count (u8), then
+    /// per watcher: id (u8), last acknowledged generation (LE u32).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.generation.to_bytes();
+        out[0] = DEVICE_STATE_VERSION;
+        out.push(self.registry.len() as u8); // at most MAX_WATCHERS = 255
+        for (id, acked) in self.registry.entries() {
+            out.push(id);
+            out.extend_from_slice(&acked.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<DeviceState, Error> {
+        match b.first() {
+            Some(1) => Ok(DeviceState { generation: Generation::from_bytes(b)?, registry: Registry::default() }),
+            Some(&DEVICE_STATE_VERSION) => {
+                if b.len() < STATE_LEN + 1 {
+                    return Err(Error::BadState(format!("{} bytes is too short for version 2", b.len())));
+                }
+                let mut v1 = b[..STATE_LEN].to_vec();
+                v1[0] = STATE_VERSION;
+                let generation = Generation::from_bytes(&v1)?;
+                let count = b[STATE_LEN] as usize;
+                let entries = &b[STATE_LEN + 1..];
+                if entries.len() != count * WATCHER_ENTRY_LEN {
+                    return Err(Error::BadState(format!("{count} watchers in {} bytes", entries.len())));
+                }
+                let registry = Registry::from_entries(
+                    entries
+                        .chunks_exact(WATCHER_ENTRY_LEN)
+                        .map(|e| (e[0], u32::from_le_bytes(e[1..].try_into().unwrap()))),
+                )
+                .map_err(Error::BadState)?;
+                Ok(DeviceState { generation, registry })
+            }
+            Some(v) => Err(Error::BadState(format!("version {v}, expected 1 or {DEVICE_STATE_VERSION}"))),
+            None => Err(Error::BadState("empty".into())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +226,40 @@ mod tests {
         assert!(Generation::from_bytes(&bad).is_err(), "unknown version");
         let zero = Generation { counter: 0, uuid: [0; UUID_LEN] }.to_bytes();
         assert!(Generation::from_bytes(&zero).is_err(), "generation 0 is never issued");
+    }
+
+    #[test]
+    fn device_state_round_trips_with_its_registry() {
+        let mut registry = Registry::default();
+        registry.register(3).unwrap();
+        registry.register(3).unwrap();
+        registry.deregister(1);
+        let state = DeviceState { generation: Generation { counter: 3, uuid: [7; UUID_LEN] }, registry };
+        assert_eq!(DeviceState::from_bytes(&state.to_bytes()).unwrap(), state);
+    }
+
+    #[test]
+    fn m6_snapshots_still_decode_with_no_watchers() {
+        let g = Generation { counter: 4, uuid: [9; UUID_LEN] };
+        let state = DeviceState::from_bytes(&g.to_bytes()).unwrap();
+        assert_eq!(state.generation, g);
+        assert!(state.registry.is_empty());
+    }
+
+    #[test]
+    fn device_state_rejects_bad_registries() {
+        let g = Generation { counter: 2, uuid: [1; UUID_LEN] };
+        let mut good = DeviceState { generation: g, registry: Registry::default() }.to_bytes();
+        good[STATE_LEN] = 1; // claims one watcher, has none
+        assert!(DeviceState::from_bytes(&good).is_err());
+        let mut zero_id = DeviceState { generation: g, registry: Registry::default() }.to_bytes();
+        zero_id[STATE_LEN] = 1;
+        zero_id.extend_from_slice(&[0, 2, 0, 0, 0]); // id 0 is reserved
+        assert!(DeviceState::from_bytes(&zero_id).is_err());
+        let mut dup = DeviceState { generation: g, registry: Registry::default() }.to_bytes();
+        dup[STATE_LEN] = 2;
+        dup.extend_from_slice(&[5, 2, 0, 0, 0, 5, 2, 0, 0, 0]);
+        assert!(DeviceState::from_bytes(&dup).is_err());
+        assert!(DeviceState::from_bytes(&[3]).is_err(), "unknown version");
     }
 }
