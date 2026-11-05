@@ -62,7 +62,10 @@ Delivered (branch `m6-fork-safety`):
   a FIFO after each restore.
 - **Negative control:** `tinyvmm --restore … --genid-no-bump` keeps the
   parent's generation and UUID.
-- `crates/vmm-core/tests/m6_fork_safety.rs`: 4 clones plus 2 controls.
+- `tinyvmm --no-hw-rng` (boot only; clones inherit it): hides RDRAND/RDSEED.
+- **Compatibility:** snapshots taken before M6 have no `GENID` section and no
+  longer restore. Raised with the user on 5 Nov.
+- `crates/vmm-core/tests/m6_fork_safety.rs`: 4 clones plus 2 controls, plus the early-restore test.
 
 What the M6 test pins down: across 4 clones, the plain application's bytes,
 UUID and nonce are identical, and the shimmed one's are all distinct. The
@@ -70,31 +73,54 @@ pre-snapshot secret is identical everywhere, and the agent reseeded in every
 clone. In the 2 no-bump controls, the shimmed output stays identical and the
 agent never fires.
 
+Third M6 test (added 5 Nov, after the E3 investigation): a clone restored
+before its kernel CRNG is ready. The guest boots with `--no-hw-rng`, which
+hides RDRAND and RDSEED, and is snapshotted early. The test asserts that the
+CRNG was not ready at snapshot time. The agent must log a deferred reseed,
+stay alive, and complete the reseed once the CRNG is ready (forced with a
+blocking `/dev/random` read, so the test doesn't depend on idle-guest entropy
+rates). The original agent died with `RNDRESEEDCRNG: ENODATA`. Passed 5 of 5.
+
 Mutation checks, each re-run against the real guest:
 
 | Broken on purpose | Caught? |
 |---|---|
+| Agent treats ENODATA from RNDRESEEDCRNG as fatal (the original bug) | yes (loud timeout) |
 | VMM gives every clone the parent's UUID (counter still bumped) | yes |
 | VMM does not bump the generation | yes (no reseed; loud timeout) |
 | Shim reseeds from the PID instead of the UUID | yes: VM clones share PIDs, which is why PID-based fork detection (OpenSSL's) is blind to VM cloning |
 
-### Finding for E3: the kernel pool in this configuration
+### Finding for E3: the kernel pool heals itself (investigated 5 Nov)
 
-In clones restored *without* the agent firing (`--genid-no-bump`), two
-clones' `/dev/urandom` output already differs. It still differs after
-hiding RDRAND and RDSEED from the guest (a throwaway experiment, reverted).
-The likely cause: the snapshot is taken a few seconds after boot, while the
-5.10 CRNG still takes interrupt-timing entropy, and that timing differs per
-clone. Not verified further. In that experiment the agent's reseed log line
-also did not appear, and I did not chase why. (In the normal configuration
-the M6 test asserts that line, and it passes.)
+The pinned 5.10.245 kernel carries the backported 5.18 `random.c` design.
+Confirmed against its source and in experiments (worktree branch
+`e3-kernel-pool-investigation`, not for merging):
 
-Consequence: the M6 test shows that the agent *performs* the kernel reseed,
-not that the reseed is what makes the kernel pool diverge. E3's kernel rows
-need a deliberate setup: snapshot after `crng init done` and after the
-pool's interrupt entropy has settled, and decide what entropy sources the
-guest gets. Otherwise the "no mitigation" column will read "distinct" for
-reasons unrelated to any mitigation.
+- Between reseeds, CRNG output is deterministic, so clones of one snapshot
+  start out **identical** at the kernel level.
+- Each read first reseeds if the seed is older than max(1 s, uptime/2) during
+  the first 120 s of uptime, or 60 s after that (`crng_has_old_seed`). A
+  reseed mixes in RDSEED/RDRAND (or the TSC) and interrupt timing, which
+  differ per clone. So **clones heal by themselves at their first reseed after
+  restore**, even with no agent. Hiding RDRAND doesn't change this.
+- The M6 snapshot was taken about 2.6 s after boot, so the window was about
+  1 s: that is why agent-less clones already differed.
+- Reproduced: force `RNDRESEEDCRNG` just before a snapshot taken about 30 s
+  after boot. Agent-less clones are then byte-identical for `getrandom()` and
+  `/dev/urandom` until the window closes; clones with the agent are distinct.
+  No VMM change needed.
+
+Consequences:
+
+- **The headline demo is unaffected.** Userspace PRNG state and secrets
+  derived before the snapshot never heal.
+- **E3's kernel rows** (getrandom, urandom, arc4random-via-getrandom) report
+  "identical within the self-heal window, distinct after", measured with the
+  setup above, recording each read's uptime. At the kernel level the agent
+  shrinks a ≤ 60 s window to one poll interval plus about 0.4 ms.
+- **SRS §1.2 needs a qualifier** for kernel-level collisions. Wording to be
+  proposed to and approved by the user; not yet changed.
+- The investigation also found the agent's ENODATA bug, fixed above.
 
 ---
 

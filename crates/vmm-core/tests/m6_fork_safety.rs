@@ -17,6 +17,11 @@
 //!    identical and the agent must not fire, so the fix in (1) comes from the
 //!    generation signal and nothing else.
 //!
+//! 3. Robustness: a clone restored before its kernel CRNG has initialized
+//!    (booted with `--no-hw-rng`, snapshotted early) must not lose its agent.
+//!    The reseed is refused (ENODATA) until the CRNG is ready; the agent must
+//!    defer it, stay alive, and complete it once the CRNG is ready.
+//!
 //! Runs unprivileged (C4). Deadlines: see `common/mod.rs`.
 
 mod common;
@@ -150,4 +155,66 @@ fn without_a_generation_bump_the_shim_and_agent_do_nothing() {
     for (i, console) in consoles.iter().enumerate() {
         assert!(!console.contains(RESEEDED), "[control{i}] agent reseeded without a generation change:\n{console}");
     }
+}
+
+/// A snapshot of a guest without RDRAND/RDSEED, taken with its agent running
+/// but before its kernel CRNG has initialized.
+fn early_snapshot_without_hw_rng() -> &'static PathBuf {
+    static SNAP: OnceLock<PathBuf> = OnceLock::new();
+    SNAP.get_or_init(|| {
+        let (kernel, initrd) = guest_artifacts();
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("m6-no-hw-rng");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("guest.snap");
+
+        let mut guest = Guest::spawn(
+            "early-origin",
+            &[
+                "--kernel".as_ref(),
+                kernel.as_os_str(),
+                "--initrd".as_ref(),
+                initrd.as_os_str(),
+                "--no-hw-rng".as_ref(),
+                "--snapshot".as_ref(),
+                path.as_os_str(),
+            ],
+        );
+        guest.wait_for(PROMPT);
+        guest.send("genid-agent &\n");
+        guest.wait_for_anywhere("genid-agent: watching generation 1");
+        // Precondition, checked rather than assumed: without a hardware RNG
+        // the CRNG initializes seconds into boot, so at this point it has not.
+        // If it ever has, this test could not exercise the deferral; fail
+        // loudly instead of passing vacuously.
+        guest.send("echo \"C\"\"RNG\" ready=$(dmesg | grep -c 'crng init done'); snapshot-now\n");
+        guest.wait_for("CRNG ready=");
+        let ready = guest.wait_for("\n");
+        assert_eq!(ready.trim(), "0", "precondition: the CRNG initialized before the snapshot");
+        guest.wait_for("TINYVMM:SNAPSHOT-NOW");
+        let (status, stderr) = guest.wait_exit();
+        assert!(status.success(), "snapshotting VM exited {status:?}; stderr:\n{stderr}");
+        path
+    })
+}
+
+#[test]
+fn agent_defers_the_reseed_when_restored_before_the_crng_is_ready() {
+    let snap = early_snapshot_without_hw_rng();
+    let mut clone = Guest::spawn("early-clone", &["--restore".as_ref(), snap.as_os_str()]);
+    clone.wait_for(PROMPT);
+    // RNDRESEEDCRNG is refused while the CRNG is not ready: deferred, not fatal.
+    clone.wait_for_anywhere("UUID credited, but the CRNG is not initialized yet; reseed deferred");
+
+    // A blocking read makes this kernel collect jitter entropy until the CRNG
+    // is ready (wait_for_random_bytes), so the test does not depend on how
+    // fast an idle guest gathers interrupt entropy.
+    clone.send("head -c 1 /dev/random > /dev/null; echo \"B\"\"LOCKED\"\n");
+    clone.wait_for("BLOCKED");
+    clone.wait_for_anywhere("genid-agent: generation 2: deferred reseed done");
+
+    clone.send("pidof genid-agent > /dev/null && echo \"A\"\"LIVE\"\n");
+    clone.wait_for("ALIVE");
+    let console = reboot(clone);
+    assert!(!console.contains("genid-agent: ioctl"), "the agent hit a fatal error:\n{console}");
 }

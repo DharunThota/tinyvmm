@@ -21,6 +21,16 @@
  * bounds how long a clone runs on the snapshot's CRNG state; it is a
  * parameter of the M7 barrier measurements (E4).
  *
+ * A clone can be restored before its kernel's CRNG has finished initializing
+ * (a snapshot taken early in boot, on a guest without RDRAND/RDSEED). Then
+ * RNDRESEEDCRNG fails with ENODATA: the 5.10.245 kernel (which carries the
+ * 5.18 random.c design) refuses to reseed a CRNG that is not ready yet
+ * (random_ioctl, drivers/char/random.c). That is not an error here. The UUID
+ * has already been credited, so it goes into the entropy that completes the
+ * initialization, and the kernel reseeds itself when that happens. The agent
+ * marks the reseed deferred and retries on every poll until it succeeds, so
+ * "reseeded" is logged only once it is true.
+ *
  * Not here yet: notifying registered watchers. That is FR-7, built in M7.
  *
  * Usage: genid-agent [-i POLL_MS]
@@ -53,8 +63,8 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
-/* Feed the UUID to the kernel pool and force a CRNG reseed (steps 1-3). */
-static void reseed_kernel(const uint8_t uuid[16])
+/* Steps 1 and 2: feed the UUID to the kernel pool, crediting it. */
+static void feed_pool(const uint8_t uuid[16])
 {
     /* struct rand_pool_info ends in a flexible array; give it room for 16 bytes. */
     struct {
@@ -74,10 +84,24 @@ static void reseed_kernel(const uint8_t uuid[16])
     memcpy(add.buf, uuid, 16);
     if (ioctl(random, RNDADDENTROPY, &add) != 0)
         die("ioctl RNDADDENTROPY");
-    if (ioctl(random, RNDRESEEDCRNG) != 0)
-        die("ioctl RNDRESEEDCRNG");
     close(urandom);
     close(random);
+}
+
+/* Step 3: force a CRNG reseed. Returns 1 if done, 0 if the CRNG is not
+ * initialized yet (ENODATA; retry later). Any other failure is fatal. */
+static int force_reseed(void)
+{
+    int random = open("/dev/random", O_WRONLY | O_CLOEXEC);
+    int ok;
+
+    if (random < 0)
+        die("open /dev/random");
+    ok = ioctl(random, RNDRESEEDCRNG) == 0;
+    if (!ok && errno != ENODATA)
+        die("ioctl RNDRESEEDCRNG");
+    close(random);
+    return ok;
 }
 
 int main(int argc, char **argv)
@@ -102,18 +126,36 @@ int main(int argc, char **argv)
     fprintf(stderr, "genid-agent: watching generation %u, polling every %ld ms\n", seen, poll_ms);
 
     struct timespec interval = { poll_ms / 1000, (poll_ms % 1000) * 1000000L };
+    /* Set while a reseed is owed but the CRNG was not ready to take it. */
+    int deferred = 0;
+    uint64_t deferred_since = 0;
+
     for (;;) {
         nanosleep(&interval, NULL);
         uint32_t current = genid_mmio_generation(regs);
-        if (current == seen)
-            continue;
 
-        uint8_t uuid[16];
-        uint64_t started = now_ns();
-        genid_mmio_uuid(regs, uuid);
-        reseed_kernel(uuid);
-        fprintf(stderr, "genid-agent: generation %u -> %u: kernel pool reseeded in %llu us\n",
-                seen, current, (unsigned long long)((now_ns() - started) / 1000));
-        seen = current;
+        if (current != seen) {
+            uint8_t uuid[16];
+            uint64_t started = now_ns();
+            genid_mmio_uuid(regs, uuid);
+            feed_pool(uuid);
+            if (force_reseed()) {
+                deferred = 0;
+                fprintf(stderr, "genid-agent: generation %u -> %u: kernel pool reseeded in %llu us\n",
+                        seen, current, (unsigned long long)((now_ns() - started) / 1000));
+            } else {
+                if (!deferred)
+                    deferred_since = started;
+                deferred = 1;
+                fprintf(stderr, "genid-agent: generation %u -> %u: UUID credited, but the CRNG is not "
+                        "initialized yet; reseed deferred\n", seen, current);
+            }
+            seen = current;
+        } else if (deferred && force_reseed()) {
+            deferred = 0;
+            fprintf(stderr, "genid-agent: generation %u: deferred reseed done; kernel pool reseeded "
+                    "%llu ms after the generation change\n",
+                    seen, (unsigned long long)((now_ns() - deferred_since) / 1000000));
+        }
     }
 }

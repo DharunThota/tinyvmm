@@ -2,7 +2,7 @@
 //! snapshot it, and restore clones of it (M3).
 //!
 //! ```text
-//! tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [boot and run options]
+//! tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--no-hw-rng] [run options]
 //! tinyvmm --restore SNAPSHOT [run options]
 //!
 //! run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]
@@ -24,6 +24,9 @@
 //! that on purpose: the clone keeps its parent's generation and UUID, so a
 //! test can show that in-guest mitigations react to the generation signal
 //! and to nothing else. Never use it for anything but that control.
+//!
+//! `--no-hw-rng` hides RDRAND and RDSEED from the guest (clones inherit it),
+//! for a guest whose kernel CRNG initializes late, as on hosts without them.
 //!
 //! Exit status: 0 when the guest resets itself (`reboot -f`, or after a panic
 //! with `panic=1`; check the log for "Kernel panic") or a snapshot was written,
@@ -62,11 +65,12 @@ struct Args {
     snapshot_on: String,
     restore: Option<PathBuf>,
     genid_no_bump: bool,
+    no_hw_rng: bool,
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [run options]\n\
+        "usage: tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--no-hw-rng] [run options]\n\
          \x20      tinyvmm --restore SNAPSHOT [run options]\n\
          run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]\n\
          restore-only: [--genid-no-bump]  (negative control: keep the parent's generation)\n\
@@ -87,6 +91,7 @@ fn parse_args() -> Result<Args, String> {
         snapshot_on: DEFAULT_SNAPSHOT_MARKER.to_string(),
         restore: None,
         genid_no_bump: false,
+        no_hw_rng: false,
     };
     let mut boot_flag_given = false;
     let mut it = std::env::args().skip(1);
@@ -119,6 +124,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--restore" => args.restore = Some(value()?.into()),
             "--genid-no-bump" => args.genid_no_bump = true,
+            "--no-hw-rng" => {
+                args.no_hw_rng = true;
+                boot_flag_given = true;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -127,7 +136,9 @@ fn parse_args() -> Result<Args, String> {
         (Some(_), Some(_)) => return Err("--kernel and --restore are mutually exclusive".into()),
         // RAM size, kernel, initramfs and command line all come from the snapshot.
         (None, Some(_)) if boot_flag_given => {
-            return Err("--initrd, --mem and --cmdline only apply when booting with --kernel".into())
+            return Err("--initrd, --mem, --cmdline and --no-hw-rng only apply when booting with --kernel \
+                        (a restore inherits them from the snapshot)"
+                .into())
         }
         _ => {}
     }
@@ -270,6 +281,10 @@ fn boot(args: &Args, kernel_path: &str) -> Result<Vm, Box<dyn std::error::Error>
         ram_size: args.mem_mib << 20,
         platform: Platform::Pc,
     })?;
+    if args.no_hw_rng {
+        vm.hide_hw_rng()?;
+        eprintln!("tinyvmm: --no-hw-rng: RDRAND and RDSEED hidden from the guest");
+    }
     // Announce the generation-ID device to the guest, the way virtio-mmio
     // devices are announced: guest code maps it only if this is present
     // (guest/include/genid_mmio.h).

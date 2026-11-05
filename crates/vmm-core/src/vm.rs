@@ -383,6 +383,32 @@ impl Vm {
         Ok(())
     }
 
+    /// Hide the hardware random-number instructions, RDRAND and RDSEED, from
+    /// the guest's CPUID, as on a host or cloud that does not expose them.
+    /// Call before the first run. A snapshot saves the CPUID, so clones
+    /// restored from it inherit this.
+    ///
+    /// Used to reproduce a guest whose kernel CRNG initializes late, from
+    /// interrupt and timer entropy only (M6 agent test; a "no hardware RNG"
+    /// configuration for E3). CPUID.01H:ECX bit 30 is RDRAND and
+    /// CPUID.(EAX=07H,ECX=0):EBX bit 18 is RDSEED (SDM Vol. 2A, CPUID,
+    /// Tables 3-10 and 3-8).
+    pub fn hide_hw_rng(&self) -> Result<(), Error> {
+        const CPUID_1_ECX_RDRAND: u32 = 1 << 30;
+        const CPUID_7_EBX_RDSEED: u32 = 1 << 18;
+        let mut cpuid = self.vcpu.get_cpuid2(KVM_MAX_CPUID_ENTRIES).map_err(Error::Cpuid)?;
+        for entry in cpuid.as_mut_slice() {
+            match (entry.function, entry.index) {
+                (0x1, _) => entry.ecx &= !CPUID_1_ECX_RDRAND,
+                (0x7, 0) => entry.ebx &= !CPUID_7_EBX_RDSEED,
+                _ => {}
+            }
+        }
+        // KVM accepts a new CPUID until the vCPU first runs (api.rst,
+        // KVM_SET_CPUID2: changing it after KVM_RUN is rejected).
+        self.vcpu.set_cpuid2(&cpuid).map_err(Error::Cpuid)
+    }
+
     /// Guest RAM, for loading code and inspecting results.
     pub fn memory(&self) -> &GuestMemory {
         &self.memory
