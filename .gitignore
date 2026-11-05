@@ -37,3 +37,6 @@ docs/presentation/latex/*.synctex.gz
 /bench/.venv/
 # A sweep still in progress
 /bench/results/*.partial
+
+# Python bytecode
+__pycache__/
