@@ -13,7 +13,9 @@ interquartile-range bars.
 
 The delay plot also draws the model the measurement should match: k
 watchers each notice the change at their next poll, a uniform wait in
-[0, poll), and the barrier waits for the last, expected poll * k / (k + 1).
+[0, poll), and the barrier waits for the last. The points are medians, so
+the model line is the median of that maximum, poll * 0.5^(1/k) (its mean
+would be poll * k/(k+1)). Handling time per watcher comes on top.
 
 Encoding: one categorical colour per barrier mode (reference palette slots
 1-3: blue, orange, aqua, which validate against each other for colour-vision
@@ -80,8 +82,9 @@ def figure(data, metric, ylabel, title, filename, scale=1e-3, modes=tuple(MODES)
         ends = []
         if model_poll_ms is not None:
             ks = [1, 2, 4, 8]
-            model = [model_poll_ms * k / (k + 1) for k in ks]
-            ax.plot(ks, model, color=MUTED, linewidth=1, linestyle=(0, (4, 3)), label=f"model: {model_poll_ms:g}·k/(k+1) ms")
+            model = [model_poll_ms * 0.5 ** (1 / k) for k in ks]
+            ax.plot(ks, model, color=MUTED, linewidth=1, linestyle=(0, (4, 3)),
+                    label=f"model (median): {model_poll_ms:g}·0.5^(1/k) ms")
             ends.append((ks[-1], model[-1], "model"))
         for mode in modes:
             rows = data.get((mem, mode))

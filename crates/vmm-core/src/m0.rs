@@ -121,6 +121,7 @@ pub fn run_m0_guest() -> Result<RunOutcome, Error> {
         // The payload makes exactly three exits: two IO, one HLT.
         max_exits: Some(16),
         deadline: Some(Duration::from_secs(5)),
+        snapshot_at: None,
     };
     vm.run(&policy)
 }

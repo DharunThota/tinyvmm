@@ -80,6 +80,12 @@ pub struct RunPolicy {
     /// idle Linux guest blocks inside `KVM_RUN` with no exits at all, so a check
     /// that only runs between exits would never fire.
     pub deadline: Option<Duration>,
+    /// Stop with [`StopReason::SnapshotRequested`] once this much wall-clock
+    /// time has passed: a snapshot at a moment the host chooses, unrelated
+    /// to anything the guest is doing (E4; the console-marker trigger ties
+    /// the snapshot to guest output). Enforced by the same watchdog as
+    /// `deadline`, so it fires even if the guest makes no exits.
+    pub snapshot_at: Option<Duration>,
 }
 
 impl Default for RunPolicy {
@@ -89,6 +95,7 @@ impl Default for RunPolicy {
             // of 64 is enormous by comparison and still terminates promptly.
             max_exits: Some(64),
             deadline: Some(Duration::from_secs(5)),
+            snapshot_at: None,
         }
     }
 }
@@ -96,7 +103,7 @@ impl Default for RunPolicy {
 impl RunPolicy {
     /// No limits: run until the guest stops itself. For an interactive guest.
     pub fn unbounded() -> Self {
-        RunPolicy { max_exits: None, deadline: None }
+        RunPolicy { max_exits: None, deadline: None, snapshot_at: None }
     }
 }
 
@@ -538,12 +545,30 @@ impl Vm {
         let started = Instant::now();
         // Interrupts KVM_RUN at the deadline. Dropped - and so stopped and
         // joined - on every return path below, before this thread can exit.
-        let _watchdog = match policy.deadline {
+        // Wakes for whichever comes first: the deadline or a timed snapshot.
+        let wake_at = match (policy.deadline, policy.snapshot_at) {
+            (Some(d), Some(s)) => Some(d.min(s)),
+            (d, s) => d.or(s),
+        };
+        let _watchdog = match wake_at {
             Some(d) => Some(Watchdog::start(started + d)?),
             None => None,
         };
 
         loop {
+            // A timed snapshot, checked before the deadline: the vCPU is
+            // outside KVM_RUN here, at an exit or a watchdog kick, which
+            // `save_snapshot` completes before reading state.
+            if let Some(at) = policy.snapshot_at {
+                if started.elapsed() >= at {
+                    return Ok(RunStats {
+                        exit_count: self.exit_count,
+                        stop_reason: StopReason::SnapshotRequested,
+                        elapsed: started.elapsed(),
+                    });
+                }
+            }
+
             // Deadline check happens before each KVM_RUN, so a guest that keeps
             // exiting quickly cannot spin here past the deadline.
             if let Some(deadline) = policy.deadline {

@@ -5,7 +5,7 @@
 //! tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--no-hw-rng] [run options]
 //! tinyvmm --restore SNAPSHOT [run options]
 //!
-//! run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]
+//! run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER | --snapshot-at MS]]
 //! restore-only: [--barrier off|strict|timeout:MS] [--ready-fd N] [--genid-no-bump]
 //! ```
 //!
@@ -15,6 +15,9 @@
 //! With `--snapshot PATH`, the first time the guest prints MARKER (default
 //! `TINYVMM:SNAPSHOT-NOW`, which the guest's `snapshot-now` command prints),
 //! tinyvmm stops the vCPU, writes a snapshot to PATH, and exits. With
+//! `--restore`, it resumes that snapshot; `--snapshot-at MS` instead takes
+//! the snapshot MS milliseconds after the VM starts running, at a moment the
+//! host picks rather than one tied to guest output (used by E4). With
 //! `--restore`, it resumes that snapshot; guest RAM is the snapshot file
 //! mapped copy-on-write, so any number of clones can run from one file.
 //!
@@ -74,6 +77,7 @@ struct Args {
     timeout: Option<Duration>,
     snapshot: Option<PathBuf>,
     snapshot_on: String,
+    snapshot_at: Option<Duration>,
     restore: Option<PathBuf>,
     genid_no_bump: bool,
     no_hw_rng: bool,
@@ -85,7 +89,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: tinyvmm --kernel PATH [--initrd PATH] [--mem MIB] [--cmdline STR] [--no-hw-rng] [run options]\n\
          \x20      tinyvmm --restore SNAPSHOT [run options]\n\
-         run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER]]\n\
+         run options: [--timeout SECS] [--snapshot PATH [--snapshot-on MARKER | --snapshot-at MS]]\n\
          restore-only: [--barrier off|strict|timeout:MS] [--ready-fd N]\n\
          \x20             [--genid-no-bump]  (negative control: keep the parent's generation)\n\
          defaults: --mem {DEFAULT_MEM_MIB}, --cmdline \"{DEFAULT_CMDLINE}\",\n\
@@ -103,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
         timeout: None,
         snapshot: None,
         snapshot_on: DEFAULT_SNAPSHOT_MARKER.to_string(),
+        snapshot_at: None,
         restore: None,
         genid_no_bump: false,
         no_hw_rng: false,
@@ -139,6 +144,10 @@ fn parse_args() -> Result<Args, String> {
                     return Err("--snapshot-on needs a non-empty marker".into());
                 }
             }
+            "--snapshot-at" => {
+                let ms: u64 = value()?.parse().map_err(|_| "--snapshot-at takes milliseconds")?;
+                args.snapshot_at = Some(Duration::from_millis(ms));
+            }
             "--restore" => args.restore = Some(value()?.into()),
             "--genid-no-bump" => {
                 args.genid_no_bump = true;
@@ -173,6 +182,9 @@ fn parse_args() -> Result<Args, String> {
                 .into())
         }
         _ => {}
+    }
+    if args.snapshot_at.is_some() && args.snapshot.is_none() {
+        return Err("--snapshot-at needs --snapshot PATH".into());
     }
     if restore_flag_given && args.restore.is_none() {
         return Err("--genid-no-bump, --barrier and --ready-fd only apply with --restore".into());
@@ -302,7 +314,7 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
         BarrierRuntime::start(barrier_state, resume, restored.unwrap_or_default(), ready_sink, report)?;
     bus = bus.with_barrier(barrier_handle.clone());
 
-    let policy = RunPolicy { max_exits: None, deadline: args.timeout };
+    let policy = RunPolicy { max_exits: None, deadline: args.timeout, snapshot_at: args.snapshot_at };
     let result = vm.run_with(&policy, &mut bus);
     // Stop the barrier thread (it writes any final report) whatever happened.
     drop(barrier_runtime);
