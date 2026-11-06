@@ -67,8 +67,8 @@ fn make_snapshot(dir: &str, setup: &[(&str, &str)]) -> Snap {
         guest.wait_for_anywhere(marker);
     }
     // Uptime ~6 s at the reseed, so the self-heal window is max(1, 6/2) = 3 s.
-    guest.send("sleep 6; genid-agent --reseed-now && snapshot-now\n");
-    guest.wait_for("reseed-now done at uptime ");
+    guest.send("sleep 6; e3probe --crng-reseed && snapshot-now\n");
+    guest.wait_for("crng-reseed done at uptime ");
     let reseed_up: f64 = guest.wait_for("\n").trim().parse().expect("reseed uptime");
     guest.wait_for("TINYVMM:SNAPSHOT-NOW");
     let (status, stderr) = guest.wait_exit();

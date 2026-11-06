@@ -22,7 +22,7 @@
 # this kernel's CRNG reseeds itself once its seed is older than
 # max(1 s, uptime/2) under 120 s of uptime (60 s after), and every clone's
 # self-reseed draws different entropy. So: RDRAND stays visible; the harness
-# forces a reseed (genid-agent --reseed-now) immediately before the snapshot,
+# forces a reseed (e3probe --crng-reseed) immediately before the snapshot,
 # which fixes the CRNG's birth; and each clone reads at once after restore.
 # Every read records its guest uptime, so the summary can show it fell inside
 # the window.
@@ -82,12 +82,12 @@ snapshot() {
         wait_for "$work/base.log" 'e3probe: shim ready'
     fi
     # One shell line: the snapshot follows the reseed with nothing in between.
-    send 0 'genid-agent --reseed-now && snapshot-now'
+    send 0 'e3probe --crng-reseed && snapshot-now'
     if ! wait "${pids[0]}"; then
         echo "$tag: base VM failed:" >&2; tail -n 20 "$work/base.log" >&2; exit 1
     fi
     forget_guests
-    grep -ao 'reseed-now done at uptime [0-9.]*' "$work/base.log" | awk '{print $NF}'
+    grep -ao 'crng-reseed done at uptime [0-9.]*' "$work/base.log" | awk '{print $NF}'
 }
 
 # sample RUN KIND SNAP RESEED_UP: two concurrent clones, one sample per
@@ -130,7 +130,7 @@ for ((run = 1; run <= runs; run++)); do
     for kind in none agent; do
         snap="$work/$kind.snap"
         reseed_up="$(snapshot "$kind" "$snap")"
-        [[ -n "$reseed_up" ]] || { echo "$tag: no reseed-now line in the base log" >&2; exit 1; }
+        [[ -n "$reseed_up" ]] || { echo "$tag: no crng-reseed line in the base log" >&2; exit 1; }
         sample "$run" "$kind" "$snap" "$reseed_up"
     done
     printf '\r%s: %d/%d runs   ' "$tag" "$run" "$runs" >&2

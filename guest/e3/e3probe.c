@@ -17,6 +17,14 @@
  * Dynamically linked (glibc, libcrypto), so the LD_PRELOAD shim can attach.
  *
  * Usage: e3probe LABEL REQUEST_FIFO
+ *        e3probe --crng-reseed
+ *
+ * --crng-reseed is E3's measurement setup, not a mitigation: force one kernel
+ * CRNG reseed (RNDRESEEDCRNG), print the guest uptime, exit. The harness runs
+ * it immediately before the snapshot so that clones' kernel CRNGs share a
+ * known seed age, which fixes their self-heal window (docs/STATUS.md,
+ * "Finding for E3"). It lives here, in the experiment's own probe, rather
+ * than in genid-agent: a reseed-on-demand mode for the agent is future work.
  * Output per request, one write():
  *   E3 label=L up=<uptime s> getrandom=<hex> arc4random=<hex> openssl=<hex> prng=<hex> presecret=<hex>
  */
@@ -24,6 +32,8 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/random.h>
+#include <sys/ioctl.h>
 #include <openssl/rand.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -87,10 +97,35 @@ static void uptime(char *up, size_t size)
 
 static uint8_t presecret[8];
 
+/* --crng-reseed: see the header. Exit status 0 if the reseed happened. */
+static int crng_reseed(void)
+{
+    char up[64] = "?";
+    int random_fd = open("/dev/random", O_WRONLY | O_CLOEXEC);
+    if (random_fd < 0)
+        die("open /dev/random");
+    int done = ioctl(random_fd, RNDRESEEDCRNG) == 0;
+    if (!done && errno != ENODATA)
+        die("ioctl RNDRESEEDCRNG");
+    close(random_fd);
+    int fd = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, up, sizeof up - 1);
+        up[n > 0 ? n : 0] = '\0';
+        up[strcspn(up, " \n")] = '\0';
+        close(fd);
+    }
+    /* stdout, one line, so a harness can parse it from the console. */
+    printf("e3probe: crng-reseed %s at uptime %s\n", done ? "done" : "refused (CRNG not ready)", up);
+    return done ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--crng-reseed") == 0)
+        return crng_reseed();
     if (argc != 3) {
-        fprintf(stderr, "usage: e3probe LABEL REQUEST_FIFO\n");
+        fprintf(stderr, "usage: e3probe LABEL REQUEST_FIFO | e3probe --crng-reseed\n");
         return 2;
     }
     const char *label = argv[1];
