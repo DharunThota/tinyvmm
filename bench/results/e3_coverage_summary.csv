@@ -1,0 +1,16 @@
+consumer,mitigation,runs,identical,distinct,reads,reads_in_selfheal_window
+getrandom,none,10,10,0,20,20
+getrandom,kernel,10,0,10,20,20
+getrandom,kernel+shim,10,0,10,20,20
+arc4random,none,10,10,0,20,20
+arc4random,kernel,10,0,10,20,20
+arc4random,kernel+shim,10,0,10,20,20
+openssl,none,10,10,0,20,20
+openssl,kernel,10,10,0,20,20
+openssl,kernel+shim,10,10,0,20,20
+prng,none,10,10,0,20,20
+prng,kernel,10,10,0,20,20
+prng,kernel+shim,10,0,10,20,20
+presecret,none,10,10,0,20,20
+presecret,kernel,10,10,0,20,20
+presecret,kernel+shim,10,10,0,20,20

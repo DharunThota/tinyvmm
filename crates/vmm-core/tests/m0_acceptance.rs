@@ -166,6 +166,7 @@ fn unhandled_exit_produces_a_c5_diagnostic() {
                 vm.run(&RunPolicy {
                     max_exits: Some(16),
                     deadline: Some(Duration::from_secs(5)),
+                    snapshot_at: None,
                 })
             })();
             let _ = tx.send(result);

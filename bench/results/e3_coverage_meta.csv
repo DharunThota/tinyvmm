@@ -1,0 +1,9 @@
+key,value
+date,2026-11-06T05:34:20Z
+git_commit,c7795b0-dirty
+host_kernel,7.2.14-arch1-1
+guest_kernel,5.10.245 (scripts/fetch-guest.sh)
+guest_glibc,2.44+r50+g1848099f063e-1
+guest_openssl,3.6.5-1
+runs,10
+clones_per_snapshot,2

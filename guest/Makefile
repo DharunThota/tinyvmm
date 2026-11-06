@@ -19,8 +19,14 @@ initramfs: $(BUILD)/initramfs.cpio
 # loader and libc: this host's glibc, copied in (decision of 4 Nov; its
 # version is recorded in docs/STATUS.md, since Arch updates change it).
 GLIBC_DIR ?= /usr/lib
+# E3: OpenSSL's libcrypto for the RAND_bytes row, with the libraries it links
+# against (ldd /usr/lib/libcrypto.so.3 on the build host), copied like glibc.
+# NEW guest dependency, branch e3-coverage: needs approval before any merge.
+E3_LIBS := libcrypto.so.3 libz.so.1 libzstd.so.1 libbrotlienc.so.1 libbrotlidec.so.1 \
+           libbrotlicommon.so.1 libm.so.6
 GUEST_BINS := $(BUILD)/genid-agent $(BUILD)/vmdemo $(BUILD)/ticketd $(BUILD)/libgenidshim.so \
-              $(BUILD)/sysroot/ld-linux-x86-64.so.2 $(BUILD)/sysroot/libc.so.6
+              $(BUILD)/sysroot/ld-linux-x86-64.so.2 $(BUILD)/sysroot/libc.so.6 \
+              $(BUILD)/e3probe $(E3_LIBS:%=$(BUILD)/sysroot/%)
 
 $(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-now tools/mkcpio.py cache/busybox $(GUEST_BINS) | $(BUILD)
 	python3 -I tools/mkcpio.py initramfs/files.list $@ .
@@ -31,6 +37,10 @@ $(BUILD)/genid-agent: agent/genid_agent.c include/genid.h include/genid_mmio.h i
 # M7: the asynchronous consumer the readiness barrier protects. Static.
 $(BUILD)/ticketd: demo/ticketd.c include/genid.h include/genid_mmio.h include/genid_barrier.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -static -pthread -o $@ demo/ticketd.c
+
+# E3: one process holding every consumer class; dynamic (glibc + libcrypto).
+$(BUILD)/e3probe: e3/e3probe.c | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -o $@ e3/e3probe.c -lcrypto
 
 $(BUILD)/vmdemo: demo/vmdemo.c demo/workload.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -o $@ demo/vmdemo.c

@@ -74,6 +74,34 @@ const XSAVE_LEGACY_SIZE: i32 = 4096;
 /// `MSR_IA32_TSC_DEADLINE`). See the restore order in [`Vm::restore_snapshot`].
 const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
 
+/// The count to save for PIT channel 0 (found investigating E4, 6 Nov).
+///
+/// `KVM_SET_PIT2` reloads each channel with its saved `count` and starts the
+/// countdown from the moment of the ioctl (`kvm_vm_ioctl_set_pit2` →
+/// `kvm_pit_load_count` → `create_pit_timer` at now + interval,
+/// `arch/x86/kvm/i8254.c`). For a one-shot that restarts the guest's next
+/// timer event from scratch: the pinned guest's clockevent device is the PIT
+/// in one-shot mode, so a restored clone's first timer interrupt came a full
+/// programmed count after the restore - whatever the true remaining time was,
+/// and up to 55 ms (a 16-bit count) late.
+///
+/// The remaining time cannot be saved instead: for channel 0 KVM keeps the
+/// countdown in an internal hrtimer and never updates the `count_load_time`
+/// that `KVM_GET_PIT2` reports (it is 0 in every snapshot; `pit_load_count`
+/// sets it only for channels 1 and 2). So for the one-shot modes KVM
+/// implements (0, 1, 4) save a count of 1: the restored guest takes one timer
+/// interrupt at once, and a high-resolution-timer kernel answers it by running
+/// whatever has expired and programming its true next event from its own
+/// timer queue. Periodic modes (2, 3) keep their count (their period; only
+/// the phase is lost). `None` means leave the count as it is.
+///
+/// What the guest could notice: channel 0's reload value reads back as 1.
+/// Linux does not read the PIT's count in one-shot clockevent mode; its
+/// clocksource here is the TSC.
+fn pit_channel0_restore_count(mode: u8) -> Option<u32> {
+    matches!(mode, 0 | 1 | 4).then_some(1)
+}
+
 /// `VMCONFIG` section: format of this section, RAM base, RAM size, platform.
 const VMCONFIG_VERSION: u32 = 1;
 const VMCONFIG_LEN: usize = 4 + 8 + 8 + 4;
@@ -258,7 +286,10 @@ impl Vm {
             self.vm_fd.get_irqchip(&mut chip).map_err(state_err("KVM_GET_IRQCHIP"))?;
             chips.push(chip);
         }
-        let pit = self.vm_fd.get_pit2().map_err(state_err("KVM_GET_PIT2"))?;
+        let mut pit = self.vm_fd.get_pit2().map_err(state_err("KVM_GET_PIT2"))?;
+        if let Some(count) = pit_channel0_restore_count(pit.channels[0].mode) {
+            pit.channels[0].count = count;
+        }
         let clock = self.vm_fd.get_clock().map_err(state_err("KVM_GET_CLOCK"))?;
 
         let mut vmconfig = Vec::with_capacity(VMCONFIG_LEN);
@@ -362,7 +393,6 @@ impl Vm {
         for chip in &chips {
             vm.vm_fd.set_irqchip(chip).map_err(state_err("KVM_SET_IRQCHIP"))?;
         }
-        vm.vm_fd.set_pit2(&pit).map_err(state_err("KVM_SET_PIT2"))?;
         // Restore the clock value only. Of the flags KVM_GET_CLOCK reports
         // (0xe on the M3 host), KVM_CLOCK_REALTIME and KVM_CLOCK_HOST_TSC would
         // ask KVM_SET_CLOCK to advance the clock by the wall time since the
@@ -405,6 +435,10 @@ impl Vm {
         vm.vcpu.set_debug_regs(&debugregs).map_err(state_err("KVM_SET_DEBUGREGS"))?;
         vm.vcpu.set_mp_state(mp_state).map_err(state_err("KVM_SET_MP_STATE"))?;
         vm.vcpu.set_vcpu_events(&events).map_err(state_err("KVM_SET_VCPU_EVENTS"))?;
+        // The PIT last: KVM_SET_PIT2 starts channel 0's countdown at once (see
+        // `pit_channel0_restore_count`), so arming it as the final step keeps
+        // the rest of the restore out of the guest's next timer interval.
+        vm.vm_fd.set_pit2(&pit).map_err(state_err("KVM_SET_PIT2"))?;
 
         Ok((vm, meta, RestoreStats { read, install: started.elapsed() }))
     }
@@ -460,5 +494,19 @@ mod tests {
         };
         chip = pod_from_bytes(&bytes, TAG_IOAPIC).unwrap();
         assert_eq!(pod_bytes(&chip), bytes);
+    }
+
+    #[test]
+    fn a_one_shot_channel_0_is_restored_to_fire_at_once() {
+        for mode in [0, 1, 4] {
+            assert_eq!(pit_channel0_restore_count(mode), Some(1), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn periodic_and_unknown_modes_are_left_alone() {
+        for mode in [2, 3, 5, 0xff] {
+            assert_eq!(pit_channel0_restore_count(mode), None, "mode {mode}");
+        }
     }
 }
