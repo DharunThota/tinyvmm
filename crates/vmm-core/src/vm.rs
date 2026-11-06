@@ -720,6 +720,14 @@ fn install_kick_handler() -> Result<(), Error> {
 /// A single signal could arrive just before the vCPU thread re-enters
 /// `KVM_RUN` and be absorbed by the handler without interrupting anything;
 /// repeating it closes that race without needing `KVM_CAP_IMMEDIATE_EXIT`.
+///
+/// The thread waits with `park_timeout`, never `sleep`, and `Drop` unparks it
+/// before joining, so dropping the watchdog returns at once. With `sleep`, the
+/// join blocked for the rest of the current 20 ms nap, after `run_with` had
+/// stopped the guest and before a snapshot read its TSC - which keeps
+/// counting while the vCPU is stopped. Every snapshot then recorded a clock
+/// up to 20 ms in the future, and restored clones jumped forward (found
+/// investigating E4, 6 Nov; regression test below).
 struct Watchdog {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -743,9 +751,10 @@ impl Watchdog {
                         // owned by a stack frame on that thread, and its Drop
                         // stops and joins this thread before that frame returns.
                         unsafe { libc::pthread_kill(vcpu_thread, kick_signal()) };
-                        thread::sleep(Duration::from_millis(20));
+                        thread::park_timeout(Duration::from_millis(20));
                     } else {
-                        thread::sleep((deadline - now).min(Duration::from_millis(20)));
+                        // A spurious wakeup only means one more loop check.
+                        thread::park_timeout((deadline - now).min(Duration::from_millis(20)));
                     }
                 }
             })
@@ -759,7 +768,34 @@ impl Drop for Watchdog {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
+            // Wake it now rather than waiting out its nap (see the type docs).
+            handle.thread().unpark();
             let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    /// Dropping the watchdog must not wait out its 20 ms nap: that delay sat
+    /// between stopping the guest and reading its clock for a snapshot.
+    fn drop_takes(deadline: Instant) -> Duration {
+        let watchdog = Watchdog::start(deadline).unwrap();
+        thread::sleep(Duration::from_millis(5)); // let it settle into a nap
+        let started = Instant::now();
+        drop(watchdog);
+        started.elapsed()
+    }
+
+    #[test]
+    fn dropping_the_watchdog_is_prompt_before_and_after_its_deadline() {
+        // Before the deadline (napping toward it) and after it (kicking every
+        // 20 ms; the kick handler is a no-op, so the signals are harmless).
+        for deadline in [Instant::now() + Duration::from_secs(10), Instant::now()] {
+            let took = drop_takes(deadline);
+            assert!(took < Duration::from_millis(5), "drop took {took:?}");
         }
     }
 }
