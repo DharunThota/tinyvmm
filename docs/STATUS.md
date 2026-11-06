@@ -90,14 +90,27 @@ Results (medians; the summary CSV has the IQRs):
   instead of the barrier (the delays zig-zagged with watcher count). It was
   discarded. The harness now pauses for a random 0–999 ms before each
   snapshot.
-- **Open question, not yet explained:** the measured delays sit well below
-  the independent-phase model, 10·k/(k+1) ms (5 / 6.7 / 8 / 8.9). Tick
-  snapping is ruled out: the guest uses high-resolution one-shot timers on
-  the PIT, with 1 ns resolution and `CONFIG_HZ=250`, so oneshot rounding
-  doesn't apply. A likely suspect, not verified: time that passes on the
-  guest's TSC between restoring it and the first `KVM_RUN` (the rest of the
-  restore), which would expire part of every watcher's sleep. This needs a
-  probe before the report states any explanation.
+- **E4 IS PROVISIONAL (6 Nov): the delays mostly measure a restore artefact,
+  not the barrier.** Investigated in worktree branch `e4-model-gap`:
+  - **Timer restore.** `KVM_SET_PIT2` restarts the PIT one-shot with its
+    **full** saved count from the moment of the ioctl. The saved
+    `count_load_time` is ignored (`kvm_pit_load_count` → `create_pit_timer`
+    at now + interval; checked in the kernel source, `arch/x86/kvm/i8254.c`).
+    The snapshot's count was about 2.66 ms, so the restored guest's first
+    timer interrupt arrives about 1.1 ms after resume, whatever the true
+    remaining time was.
+  - **Watchers overdue at the snapshot.** In 9 of 11 instrumented runs, the
+    watcher had already missed its 10 ms wake when the snapshot froze the
+    guest. It ran at that first interrupt, about 1 ms after resume. The cause
+    of the missed wake is **not found**: it occurs only in runs that take a
+    snapshot, never in an idle guest or a busy one without a snapshot.
+  - **Refuted:** guest time advancing during the restore. Only 0.10–0.18 ms
+    passes between the TSC write and the first KVM_RUN.
+  - **So the measured ~1.8 ms floor and its growth with k** are the
+    timer-reload residue plus sequential per-watcher handling on one vCPU,
+    not poll phase. Don't present the 10·k/(k+1) comparison. Don't quote E4
+    as the barrier's cost until the restore timer is fixed (or each watcher's
+    phase is recorded) and E4 is rerun. Decision pending with the user.
 - **Reproducibility:** the plots come from the CSVs via `bench/plot_e4.py`.
   The plotting venv is pinned in `bench/requirements.txt` (matplotlib 3.10.7;
   no package newer than two weeks when pinned). The palette is the dataviz
