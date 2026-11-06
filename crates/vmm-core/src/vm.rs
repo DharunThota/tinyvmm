@@ -775,31 +775,6 @@ impl Drop for Watchdog {
     }
 }
 
-#[cfg(test)]
-mod watchdog_tests {
-    use super::*;
-
-    /// Dropping the watchdog must not wait out its 20 ms nap: that delay sat
-    /// between stopping the guest and reading its clock for a snapshot.
-    fn drop_takes(deadline: Instant) -> Duration {
-        let watchdog = Watchdog::start(deadline).unwrap();
-        thread::sleep(Duration::from_millis(5)); // let it settle into a nap
-        let started = Instant::now();
-        drop(watchdog);
-        started.elapsed()
-    }
-
-    #[test]
-    fn dropping_the_watchdog_is_prompt_before_and_after_its_deadline() {
-        // Before the deadline (napping toward it) and after it (kicking every
-        // 20 ms; the kick handler is a no-op, so the signals are harmless).
-        for deadline in [Instant::now() + Duration::from_secs(10), Instant::now()] {
-            let took = drop_takes(deadline);
-            assert!(took < Duration::from_millis(5), "drop took {took:?}");
-        }
-    }
-}
-
 /// Render a `VcpuExit` as the `KVM_EXIT_*` name a reader can grep the kernel for.
 ///
 /// Names follow `Documentation/virt/kvm/api.rst`, §5 "The kvm_run structure".
@@ -834,5 +809,30 @@ fn describe_exit(exit: &VcpuExit<'_>) -> String {
         }
         VcpuExit::SystemEvent(kind, _) => format!("KVM_EXIT_SYSTEM_EVENT (type={kind})"),
         other => format!("unhandled exit: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    /// Dropping the watchdog must not wait out its 20 ms nap: that delay sat
+    /// between stopping the guest and reading its clock for a snapshot.
+    fn drop_takes(deadline: Instant) -> Duration {
+        let watchdog = Watchdog::start(deadline).unwrap();
+        thread::sleep(Duration::from_millis(5)); // let it settle into a nap
+        let started = Instant::now();
+        drop(watchdog);
+        started.elapsed()
+    }
+
+    #[test]
+    fn dropping_the_watchdog_is_prompt_before_and_after_its_deadline() {
+        // Before the deadline (napping toward it) and after it (kicking every
+        // 20 ms; the kick handler is a no-op, so the signals are harmless).
+        for deadline in [Instant::now() + Duration::from_secs(10), Instant::now()] {
+            let took = drop_takes(deadline);
+            assert!(took < Duration::from_millis(5), "drop took {took:?}");
+        }
     }
 }
