@@ -35,3 +35,14 @@ dir   /usr        0755 0 0
 dir   /usr/lib    0755 0 0
 file  /usr/lib/libc.so.6 build/sysroot/libc.so.6 0755 0 0
 file  /bin/phaseprobe  build/phaseprobe  0755 0 0
+
+# E3: the coverage probe, and OpenSSL's libcrypto with its dependencies,
+# copied from the host like glibc (guest/Makefile, E3_LIBS).
+file  /bin/e3probe     build/e3probe     0755 0 0
+file  /usr/lib/libcrypto.so.3     build/sysroot/libcrypto.so.3     0755 0 0
+file  /usr/lib/libz.so.1          build/sysroot/libz.so.1          0755 0 0
+file  /usr/lib/libzstd.so.1       build/sysroot/libzstd.so.1       0755 0 0
+file  /usr/lib/libbrotlienc.so.1  build/sysroot/libbrotlienc.so.1  0755 0 0
+file  /usr/lib/libbrotlidec.so.1  build/sysroot/libbrotlidec.so.1  0755 0 0
+file  /usr/lib/libbrotlicommon.so.1 build/sysroot/libbrotlicommon.so.1 0755 0 0
+file  /usr/lib/libm.so.6          build/sysroot/libm.so.6          0755 0 0
