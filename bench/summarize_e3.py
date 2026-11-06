@@ -103,20 +103,26 @@ def main():
     ]
     for consumer, label, _ in CONSUMERS:
         lines.append(f"| {label} | " + " | ".join(cell(consumer, m) for m, _ in MITIGATIONS) + " |")
-    kernel_none = [summary[(c, "none")] for c, _, k in CONSUMERS if k and c != "vdso"]
-    reads = sum(s[2] for s in kernel_none)
-    in_window = sum(s[3] for s in kernel_none)
+    def window_counts(mitigation):
+        rows = [summary[(c, mitigation)] for c, _, k in CONSUMERS if k and c != "vdso"]
+        return sum(s[3] for s in rows), sum(s[2] for s in rows)
+
+    none_in, none_reads = window_counts("none")
+    kern_in, kern_reads = window_counts("kernel")
     lines += [
         "",
         "Notes:",
-        f"- Kernel-sourced rows, no mitigation: {in_window} of {reads} clone reads fell inside the CRNG "
+        f"- Kernel-sourced rows, no mitigation: {none_in} of {none_reads} clone reads fell inside the CRNG "
         "self-heal window (seed younger than max(1 s, uptime/2)), as the setup requires; outside it the "
         "kernel reseeds itself from per-clone entropy.",
+        f"- Kernel-sourced rows, kernel reseed: {kern_in} of {kern_reads} reads were also inside that window, "
+        "so their divergence comes from the agent's reseed, not from the kernel healing itself.",
         "- vDSO row: the guest kernel (5.10.245) exports no getrandom in its vDSO "
         f"(vdso_getrandom={'/'.join(sorted(vdso_values))} in every run; the probe lists the vDSO's symbols), "
         "so the row is not applicable; vDSO getrandom needs Linux >= 6.11.",
-        "- glibc `arc4random` (glibc 2.44) draws from `getrandom()`, so it is not an independent result "
-        "from the first row (SRS §6).",
+        "- glibc `arc4random`: since glibc 2.36 it is implemented over `getrandom()` with no userspace "
+        "buffer (glibc NEWS; not re-checked against the 2.44 source), and its row tracks the first row "
+        "in every run, so it is not an independent result (SRS §6).",
     ]
     md = RESULTS / "e3_coverage_table.md"
     md.write_text("\n".join(lines) + "\n")
