@@ -207,6 +207,12 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
+    // Take the ready descriptor first: a control plane that passed a bad one
+    // should hear so before any restore work is done.
+    let ready_sink: Box<dyn io::Write + Send> = match args.ready_fd {
+        Some(fd) => Box::new(open_ready_fd(fd)?),
+        None => Box::new(io::stderr()),
+    };
     // `restored` is how long the restore took, for the barrier's report.
     let (mut vm, uart_state, generation, registry, restored) = match (&args.kernel, &args.restore) {
         (Some(kernel), _) => (boot(&args, kernel)?, None, Generation::boot()?, Registry::default(), None),
@@ -283,10 +289,6 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
     // The barrier. After a restore it gates the ready signal; after a boot
     // there is nothing to gate, but watchers still register so that a
     // snapshot records them.
-    let ready_sink: Box<dyn io::Write + Send> = match args.ready_fd {
-        Some(fd) => Box::new(open_ready_fd(fd)?),
-        None => Box::new(io::stderr()),
-    };
     let (barrier_state, report) = match restored {
         Some(_) => (Barrier::arm(args.barrier, generation.counter, registry), true),
         None => (barrier::unarmed(generation.counter, registry), false),
