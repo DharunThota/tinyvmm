@@ -19,7 +19,7 @@ initramfs: $(BUILD)/initramfs.cpio
 # loader and libc: this host's glibc, copied in (decision of 4 Nov; its
 # version is recorded in docs/STATUS.md, since Arch updates change it).
 GLIBC_DIR ?= /usr/lib
-GUEST_BINS := $(BUILD)/genid-agent $(BUILD)/vmdemo $(BUILD)/ticketd $(BUILD)/libgenidshim.so \
+GUEST_BINS := $(BUILD)/genid-agent $(BUILD)/vmdemo $(BUILD)/ticketd $(BUILD)/phaseprobe $(BUILD)/libgenidshim.so \
               $(BUILD)/sysroot/ld-linux-x86-64.so.2 $(BUILD)/sysroot/libc.so.6
 
 $(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-now tools/mkcpio.py cache/busybox $(GUEST_BINS) | $(BUILD)
@@ -27,6 +27,10 @@ $(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-
 
 $(BUILD)/genid-agent: agent/genid_agent.c include/genid.h include/genid_mmio.h include/genid_barrier.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -static -o $@ agent/genid_agent.c
+
+# PROBE (e4-model-gap), throwaway.
+$(BUILD)/phaseprobe: demo/phaseprobe.c include/genid_mmio.h include/genid_barrier.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -static -o $@ demo/phaseprobe.c
 
 # M7: the asynchronous consumer the readiness barrier protects. Static.
 $(BUILD)/ticketd: demo/ticketd.c include/genid.h include/genid_mmio.h include/genid_barrier.h | $(BUILD)

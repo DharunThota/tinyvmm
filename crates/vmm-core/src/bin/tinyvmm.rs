@@ -294,6 +294,11 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
     if report {
         eprintln!("tinyvmm: barrier {} on port 0x{BARRIER_PORT:04x}", args.barrier);
     }
+    // PROBE (e4-model-gap): guest TSC at resume, and host time since it was set.
+    if restored.is_some() {
+        let (tsc, since_set) = vm.probe_guest_tsc();
+        eprintln!("PROBE resume_tsc={tsc} host_us_since_tsc_set={}", since_set.map_or(0, |d| d.as_micros()));
+    }
     // FR-7.5: "resume" is now, just before the restored vCPU first runs.
     let resume = Instant::now();
     let (barrier_runtime, barrier_handle) =
@@ -302,6 +307,10 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
 
     let policy = RunPolicy { max_exits: None, deadline: args.timeout };
     let result = vm.run_with(&policy, &mut bus);
+    // PROBE (e4-model-gap): guest TSC the moment the run loop returned.
+    if args.snapshot.is_some() {
+        eprintln!("PROBE stop_tsc={}", vm.probe_guest_tsc().0);
+    }
     // Stop the barrier thread (it writes any final report) whatever happened.
     drop(barrier_runtime);
     let stats = result?;

@@ -47,6 +47,9 @@ use snapshot::{Metadata, Section, Tag};
 
 use crate::memory::GuestMemory;
 use crate::vm::{Platform, Vm};
+
+/// PROBE (e4-model-gap): host instant at which restore wrote the guest TSC.
+static PROBE_TSC_SET: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 use crate::Error;
 
 pub const TAG_VMCONFIG: Tag = Tag::new("VMCONFIG");
@@ -246,6 +249,10 @@ impl Vm {
         let xsave = vcpu.get_xsave().map_err(state_err("KVM_GET_XSAVE"))?;
         let xcrs = vcpu.get_xcrs().map_err(state_err("KVM_GET_XCRS"))?;
         let msrs = self.capture_msrs()?;
+        // PROBE (e4-model-gap): the guest TSC frozen into the snapshot.
+        if let Some(t) = msrs.iter().find(|m| m.index == 0x10) {
+            eprintln!("PROBE snapshot_tsc={}", t.data);
+        }
         let lapic = vcpu.get_lapic().map_err(state_err("KVM_GET_LAPIC"))?;
         let events = vcpu.get_vcpu_events().map_err(state_err("KVM_GET_VCPU_EVENTS"))?;
         let cpuid = vcpu.get_cpuid2(KVM_MAX_CPUID_ENTRIES).map_err(state_err("KVM_GET_CPUID2"))?;
@@ -390,6 +397,8 @@ impl Vm {
         unsafe { vm.vcpu.set_xsave(&xsave) }.map_err(state_err("KVM_SET_XSAVE"))?;
         vm.vcpu.set_xcrs(&xcrs).map_err(state_err("KVM_SET_XCRS"))?;
         vm.set_msrs_all(&msrs)?;
+        // PROBE (e4-model-gap): when the guest TSC was set.
+        let _ = PROBE_TSC_SET.set(Instant::now());
         vm.vcpu.set_lapic(&lapic).map_err(state_err("KVM_SET_LAPIC"))?;
         // The TSC-deadline MSR is ignored unless the LAPIC timer is already in
         // TSC-deadline mode (SDM Vol. 3A §11.5.4.1; KVM drops the write in
@@ -407,6 +416,14 @@ impl Vm {
         vm.vcpu.set_vcpu_events(&events).map_err(state_err("KVM_SET_VCPU_EVENTS"))?;
 
         Ok((vm, meta, RestoreStats { read, install: started.elapsed() }))
+    }
+
+    /// PROBE (e4-model-gap): the guest's IA32_TSC right now, and host time
+    /// since restore wrote it.
+    pub fn probe_guest_tsc(&self) -> (u64, Option<Duration>) {
+        let mut one = Msrs::from_entries(&[kvm_msr_entry { index: 0x10, ..Default::default() }]).unwrap();
+        let _ = self.vcpu.get_msrs(&mut one);
+        (one.as_slice()[0].data, PROBE_TSC_SET.get().map(|t| t.elapsed()))
     }
 
     fn set_msrs_all(&self, msrs: &[kvm_msr_entry]) -> Result<(), Error> {
