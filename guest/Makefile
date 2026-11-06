@@ -19,14 +19,18 @@ initramfs: $(BUILD)/initramfs.cpio
 # loader and libc: this host's glibc, copied in (decision of 4 Nov; its
 # version is recorded in docs/STATUS.md, since Arch updates change it).
 GLIBC_DIR ?= /usr/lib
-GUEST_BINS := $(BUILD)/genid-agent $(BUILD)/vmdemo $(BUILD)/libgenidshim.so \
+GUEST_BINS := $(BUILD)/genid-agent $(BUILD)/vmdemo $(BUILD)/ticketd $(BUILD)/libgenidshim.so \
               $(BUILD)/sysroot/ld-linux-x86-64.so.2 $(BUILD)/sysroot/libc.so.6
 
 $(BUILD)/initramfs.cpio: initramfs/files.list initramfs/init initramfs/snapshot-now tools/mkcpio.py cache/busybox $(GUEST_BINS) | $(BUILD)
 	python3 -I tools/mkcpio.py initramfs/files.list $@ .
 
-$(BUILD)/genid-agent: agent/genid_agent.c include/genid.h include/genid_mmio.h | $(BUILD)
+$(BUILD)/genid-agent: agent/genid_agent.c include/genid.h include/genid_mmio.h include/genid_barrier.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -static -o $@ agent/genid_agent.c
+
+# M7: the asynchronous consumer the readiness barrier protects. Static.
+$(BUILD)/ticketd: demo/ticketd.c include/genid.h include/genid_mmio.h include/genid_barrier.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude -static -pthread -o $@ demo/ticketd.c
 
 $(BUILD)/vmdemo: demo/vmdemo.c demo/workload.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -o $@ demo/vmdemo.c

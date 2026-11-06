@@ -32,3 +32,11 @@ docs/presentation/latex/*.synctex.gz
 
 # Claude Code agent worktrees (local only)
 .claude/worktrees/
+
+# Plotting venv (rebuild from bench/requirements.txt)
+/bench/.venv/
+# A sweep still in progress
+/bench/results/*.partial
+
+# Python bytecode
+__pycache__/

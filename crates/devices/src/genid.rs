@@ -17,6 +17,40 @@
 //! a restore, when no vCPU is running - so a reader can never see a torn
 //! update, whatever access sizes it uses.
 
+// ------------------------------------------------------------------------
+// The barrier port (M7, SRS FR-7.1, FR-7.2): how watchers register and
+// acknowledge. One 32-bit I/O port; layout shared with
+// guest/include/genid_barrier.h.
+//
+//   inl  -> register: returns the new watcher id (1..=255), or 0 if full
+//   outl <- (id << 24) | (generation & 0xffffff): acknowledge that generation
+//   outl <- (id << 24) | 0: deregister (generation 0 is never issued)
+//
+// A single 32-bit access is atomic, so watchers in different processes can
+// never interleave half-messages.
+// ------------------------------------------------------------------------
+
+/// A decoded write to the barrier port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierWrite {
+    Acknowledge { id: u8, generation_low24: u32 },
+    Deregister { id: u8 },
+}
+
+/// Decode a 32-bit write to the barrier port.
+pub fn decode_barrier_write(value: u32) -> BarrierWrite {
+    let id = (value >> 24) as u8;
+    match value & 0x00ff_ffff {
+        0 => BarrierWrite::Deregister { id },
+        generation_low24 => BarrierWrite::Acknowledge { id, generation_low24 },
+    }
+}
+
+/// The value a registration read returns: the id, or 0 if the registry is full.
+pub fn encode_registration(id: Option<u8>) -> u32 {
+    id.map_or(0, u32::from)
+}
+
 /// u32 "TVGI" read as little-endian (genid.h `GENID_MAGIC`).
 pub const GENID_MAGIC: u32 = 0x4947_5654;
 
@@ -114,5 +148,17 @@ mod tests {
         assert_eq!(straddle, [9, 9, 9, 9, 0, 0, 0, 0]);
         assert_eq!(dev.write(OFF_GENERATION, &99u32.to_le_bytes()), IgnoredWrite);
         assert_eq!(read_u32(&dev, OFF_GENERATION), 3);
+    }
+
+    #[test]
+    fn barrier_port_wire_format() {
+        assert_eq!(decode_barrier_write(0x0300_0002), BarrierWrite::Acknowledge { id: 3, generation_low24: 2 });
+        assert_eq!(
+            decode_barrier_write(0xff12_3456),
+            BarrierWrite::Acknowledge { id: 255, generation_low24: 0x12_3456 }
+        );
+        assert_eq!(decode_barrier_write(0x0700_0000), BarrierWrite::Deregister { id: 7 });
+        assert_eq!(encode_registration(Some(9)), 9);
+        assert_eq!(encode_registration(None), 0);
     }
 }

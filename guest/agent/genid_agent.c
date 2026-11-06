@@ -31,7 +31,11 @@
  * marks the reseed deferred and retries on every poll until it succeeds, so
  * "reseeded" is logged only once it is true.
  *
- * Not here yet: notifying registered watchers. That is FR-7, built in M7.
+ * Readiness barrier (M7, FR-7.2): if the VMM announces a barrier, the agent
+ * registers as a watcher and acknowledges each generation once the kernel
+ * pool has really been reseeded (a deferred reseed acknowledges when it
+ * completes). So a clone's "ready" implies a reseeded kernel CRNG. Other
+ * watchers are separate processes that watch the device themselves.
  *
  * Usage: genid-agent [-i POLL_MS]
  * Logs one line per event to stderr, prefixed "genid-agent:".
@@ -48,6 +52,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "genid_barrier.h"
 #include "genid_mmio.h"
 
 static void die(const char *what)
@@ -123,7 +128,13 @@ int main(int argc, char **argv)
     }
 
     uint32_t seen = genid_mmio_generation(regs);
-    fprintf(stderr, "genid-agent: watching generation %u, polling every %ld ms\n", seen, poll_ms);
+    uint16_t barrier_port = 0;
+    uint8_t watcher = genid_barrier_register(&barrier_port);
+    if (watcher != 0)
+        fprintf(stderr, "genid-agent: watching generation %u, polling every %ld ms, barrier watcher %u\n",
+                seen, poll_ms, watcher);
+    else
+        fprintf(stderr, "genid-agent: watching generation %u, polling every %ld ms, no barrier\n", seen, poll_ms);
 
     struct timespec interval = { poll_ms / 1000, (poll_ms % 1000) * 1000000L };
     /* Set while a reseed is owed but the CRNG was not ready to take it. */
@@ -141,6 +152,8 @@ int main(int argc, char **argv)
             feed_pool(uuid);
             if (force_reseed()) {
                 deferred = 0;
+                if (watcher != 0)
+                    genid_barrier_ack(barrier_port, watcher, current);
                 fprintf(stderr, "genid-agent: generation %u -> %u: kernel pool reseeded in %llu us\n",
                         seen, current, (unsigned long long)((now_ns() - started) / 1000));
             } else {
@@ -153,6 +166,8 @@ int main(int argc, char **argv)
             seen = current;
         } else if (deferred && force_reseed()) {
             deferred = 0;
+            if (watcher != 0)
+                genid_barrier_ack(barrier_port, watcher, seen);
             fprintf(stderr, "genid-agent: generation %u: deferred reseed done; kernel pool reseeded "
                     "%llu ms after the generation change\n",
                     seen, (unsigned long long)((now_ns() - deferred_since) / 1000000));

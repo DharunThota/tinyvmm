@@ -1,8 +1,9 @@
 # Project status
 
-**Current milestone: M6 — acceptance test passes on branch `m6-fork-safety`;
-awaiting verification before merge.**
-**Next milestone: M7** (readiness barrier and its cost, E4: the contribution).
+**Current milestone: M7 — acceptance test passes and E4 measured, on branch
+`m7-readiness-barrier`; awaiting verification before merge.**
+**Next:** E3 (coverage table; setup per the 5 Nov kernel-pool finding), the
+design document, and the report.
 
 **Scope:** SRS v1.1 (30 Oct 2026). Build order M0 → M6L → M1 → M3 → M6 → M7.
 M2, M4 and M5 are future work. **Target: complete by 15 Nov 2026; hard deadline 30 Nov 2026.**
@@ -22,7 +23,104 @@ any system update and confirm this still matches:
 
 ---
 
-## M6 — In-guest fork safety ✅ (pending merge)
+## M7 — Readiness barrier ✅ (pending merge)
+
+**Acceptance criterion:** ready withheld until every watcher acknowledges, and
+the cost measured (E4). Met on 5 Nov.
+
+Design: `docs/plans/m7-barrier-design.md`, approved 5 Nov (asynchronous-consumer
+demo; watchers self-register and are saved in the snapshot; ready line on
+`--ready-fd`). SRS amended to v1.3.
+
+Run it: `./scripts/forksafety.sh 4` (acts e and f), and `./bench/run-all.sh` for E4.
+
+Delivered (branch `m7-readiness-barrier`):
+
+- **State machine** (`crates/genid/src/barrier.rs`): pure and clock-free
+  (NFR-3). Strict, timeout and off modes; ready and all-acknowledged events
+  with the residual unsafe window; a still-waiting report every second;
+  deregistration; late registrants start out acknowledged. 16 unit tests.
+- **Snapshot:** `GENID` section v2 adds the registry. v1 (M6) snapshots still
+  restore, with no watchers.
+- **Port:** I/O port 0x0f40, announced as `tinyvmm.barrier=0xf40`. `inl`
+  registers, `outl` acknowledges or deregisters. Wire format in
+  `devices::genid`.
+- **Runtime** (`vmm-core/src/barrier.rs`): the barrier thread, timed from
+  the moment before the restored vCPU first runs. `--barrier
+  off|strict|timeout:MS`, `--ready-fd N`.
+- **Guest:** `genid_barrier.h`. The agent acknowledges only after a real
+  kernel reseed. `guest/demo/ticketd.c` is the asynchronous consumer.
+- **Tests:** `tests/m7_readiness_barrier.rs`, 4 tests, with the test acting
+  as the control plane on a real ready pipe. Passed 5 of 5.
+  Mutation-checked: strict treated as off, ticketd acknowledging before it
+  refreshes, and registry not saved are each caught. The ticketd mutation
+  shows that a barrier is only as sound as its watchers' acknowledgements.
+
+### The demo (forksafety.sh 4, acts e and f)
+
+| Clones; the control plane sends a request the moment each is ready | ticketd key and nonce | State served | Unsafe window |
+|---|---|---|---|
+| barrier off: ready at resume | identical in all 4 | generation 1 (the snapshot's) | 502 ms |
+| barrier strict: ready at 502 ms | distinct in all 4 | generation 2 (refreshed) | 0 |
+
+### E4: what the barrier costs
+
+Files: `bench/results/e4_barrier_{raw,summary,meta}.csv` and the plots
+`e4_ready_delay.png`, `e4_unsafe_window.png`, `e4_vs_restore.png`. The sweep
+covers watchers {1,2,4,8} × mode {strict, timeout:5, off} × RAM
+{256,128,64} MiB, 10 runs each (360 restores), with a fresh snapshot per run.
+The refresh time is 0, so the measurement isolates the mechanism (poll plus
+acknowledgement); poll interval 10 ms.
+
+Results (medians; the summary CSV has the IQRs):
+
+- **Restore** takes 2.4–3.3 ms and doesn't depend on RAM size (64–256 MiB),
+  because RAM is mapped copy-on-write, not copied.
+- **Strict barrier, delay to ready:** about 1.7–1.9 ms with 1 watcher, about
+  2.4–2.6 ms with 2, 3.4–4.9 ms with 4, and 4.2–6.6 ms with 8. That's 0.6×
+  restore time for one watcher, rising to 1.5–2× for 8. The barrier thread
+  releases 40–50 µs after the last acknowledgement.
+- **Off, residual unsafe window:** 1.2–1.8 ms with 1 watcher, rising to
+  3.3–7.8 ms with 8. That is the exposure strict mode removes, here with a
+  zero refresh; with a real refresh the refresh dominates (502 ms in the demo).
+- **Timeout 5 ms:** fires in 0–40 % of runs with 2–4 watchers and 60–70 % with
+  8, leaving median windows of 0.7–3 ms at 8 watchers.
+- **Method fix:** a first sweep took every snapshot at the same
+  script-determined phase of the watchers' polls and measured that phase
+  instead of the barrier (the delays zig-zagged with watcher count). It was
+  discarded. The harness now pauses for a random 0–999 ms before each
+  snapshot.
+- **E4 IS PROVISIONAL (6 Nov): the delays mostly measure a restore artefact,
+  not the barrier.** Investigated in worktree branch `e4-model-gap`:
+  - **Timer restore.** `KVM_SET_PIT2` restarts the PIT one-shot with its
+    **full** saved count from the moment of the ioctl. The saved
+    `count_load_time` is ignored (`kvm_pit_load_count` → `create_pit_timer`
+    at now + interval; checked in the kernel source, `arch/x86/kvm/i8254.c`).
+    The snapshot's count was about 2.66 ms, so the restored guest's first
+    timer interrupt arrives about 1.1 ms after resume, whatever the true
+    remaining time was.
+  - **Watchers overdue at the snapshot.** In 9 of 11 instrumented runs, the
+    watcher had already missed its 10 ms wake when the snapshot froze the
+    guest. It ran at that first interrupt, about 1 ms after resume. The cause
+    of the missed wake is **not found**: it occurs only in runs that take a
+    snapshot, never in an idle guest or a busy one without a snapshot.
+  - **Refuted:** guest time advancing during the restore. Only 0.10–0.18 ms
+    passes between the TSC write and the first KVM_RUN.
+  - **So the measured ~1.8 ms floor and its growth with k** are the
+    timer-reload residue plus sequential per-watcher handling on one vCPU,
+    not poll phase. Don't present the 10·k/(k+1) comparison. Don't quote E4
+    as the barrier's cost until the restore timer is fixed (or each watcher's
+    phase is recorded) and E4 is rerun. Decision pending with the user.
+- **Reproducibility:** the plots come from the CSVs via `bench/plot_e4.py`.
+  The plotting venv is pinned in `bench/requirements.txt` (matplotlib 3.10.7;
+  no package newer than two weeks when pinned). The palette is the dataviz
+  reference slots 1–3. The skill's palette validator could not run (no
+  Node.js on the host), so identity is also carried by marker, line style
+  and direct labels.
+
+---
+
+## M6 — In-guest fork safety ✅
 
 **Acceptance criterion:** N clones print identical output before mitigation and
 distinct output after. Met on 4 Nov.
