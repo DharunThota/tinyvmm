@@ -38,7 +38,13 @@
  * watchers are separate processes that watch the device themselves.
  *
  * Usage: genid-agent [-i POLL_MS]
+ *        genid-agent --reseed-now
  * Logs one line per event to stderr, prefixed "genid-agent:".
+ *
+ * --reseed-now (E3 harness): force one CRNG reseed and exit, printing the
+ * guest uptime at which it happened. E3 calls it just before a snapshot so
+ * that the clones' kernel CRNGs share a known birth time, which fixes their
+ * self-healing window (docs/STATUS.md, "Finding for E3").
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -113,6 +119,21 @@ int main(int argc, char **argv)
 {
     long poll_ms = 10;
     int opt;
+
+    if (argc == 2 && strcmp(argv[1], "--reseed-now") == 0) {
+        char up[64] = "?";
+        int done = force_reseed();      /* dies on anything but ENODATA */
+        int fd = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t n = read(fd, up, sizeof up - 1);
+            up[n > 0 ? n : 0] = '\0';
+            up[strcspn(up, " \n")] = '\0';
+            close(fd);
+        }
+        /* stdout, one line, so a harness can parse it from the console. */
+        printf("genid-agent: reseed-now %s at uptime %s\n", done ? "done" : "refused (CRNG not ready)", up);
+        return done ? 0 : 1;
+    }
 
     while ((opt = getopt(argc, argv, "i:")) != -1) {
         if (opt == 'i' && (poll_ms = strtol(optarg, NULL, 10)) >= 1 && poll_ms <= 10000)
