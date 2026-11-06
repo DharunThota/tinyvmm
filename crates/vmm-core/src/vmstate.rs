@@ -369,7 +369,8 @@ impl Vm {
         for chip in &chips {
             vm.vm_fd.set_irqchip(chip).map_err(state_err("KVM_SET_IRQCHIP"))?;
         }
-        vm.vm_fd.set_pit2(&pit).map_err(state_err("KVM_SET_PIT2"))?;
+        // PROBE (e4-model-gap): PIT restored last, below, with channel 0's
+        // one-shot count forced to 1 (the coordinator's change, reproduced).
         // Restore the clock value only. Of the flags KVM_GET_CLOCK reports
         // (0xe on the M3 host), KVM_CLOCK_REALTIME and KVM_CLOCK_HOST_TSC would
         // ask KVM_SET_CLOCK to advance the clock by the wall time since the
@@ -414,6 +415,19 @@ impl Vm {
         vm.vcpu.set_debug_regs(&debugregs).map_err(state_err("KVM_SET_DEBUGREGS"))?;
         vm.vcpu.set_mp_state(mp_state).map_err(state_err("KVM_SET_MP_STATE"))?;
         vm.vcpu.set_vcpu_events(&events).map_err(state_err("KVM_SET_VCPU_EVENTS"))?;
+        let mut pit = pit;
+        let ch0 = &pit.channels[0];
+        eprintln!(
+            "PROBE restore: pit0 count={} mode={} | mp_state={} | events: nmi_pending={} irq_injected={} irq_nr={} | pic_master irr={:#04x} imr={:#04x} isr={:#04x}",
+            ch0.count, ch0.mode, mp_state.mp_state,
+            events.nmi.pending, events.interrupt.injected, events.interrupt.nr,
+            // struct kvm_pic_state after chip_id+pad: last_irr, irr, imr, isr.
+            pod_bytes(&chips[0])[9], pod_bytes(&chips[0])[10], pod_bytes(&chips[0])[11],
+        );
+        if std::env::var_os("PROBE_NO_PIT_FIX").is_none() && matches!(pit.channels[0].mode, 0 | 1 | 4 | 5) {
+            pit.channels[0].count = 1;
+        }
+        vm.vm_fd.set_pit2(&pit).map_err(state_err("KVM_SET_PIT2"))?;
 
         Ok((vm, meta, RestoreStats { read, install: started.elapsed() }))
     }

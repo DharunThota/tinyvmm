@@ -543,11 +543,17 @@ impl Vm {
             None => None,
         };
 
+        // PROBE (e4-model-gap): the last 16 exits as (us since start, kind, port/addr).
+        let mut probe_ring: std::collections::VecDeque<(u128, &'static str, u64)> = std::collections::VecDeque::new();
         loop {
             // Deadline check happens before each KVM_RUN, so a guest that keeps
             // exiting quickly cannot spin here past the deadline.
             if let Some(deadline) = policy.deadline {
                 if started.elapsed() > deadline {
+                    let now = started.elapsed().as_micros();
+                    let items: Vec<String> =
+                        probe_ring.iter().map(|(t, k, a)| format!("-{}us:{k}:{a:#x}", now - t)).collect();
+                    eprintln!("PROBE exits before stop: {}", items.join(" "));
                     let diag = ExitDiagnostic::capture(
                         &self.vcpu,
                         &self.memory,
@@ -579,6 +585,10 @@ impl Vm {
                 // is not an error: go round, so the checks above can act.
                 Err(e) if e.errno() == libc::EINTR => {
                     self.exit_count += 1;
+                    probe_ring.push_back((started.elapsed().as_micros(), "eintr", 0));
+                    if probe_ring.len() > 16 {
+                        probe_ring.pop_front();
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -592,6 +602,18 @@ impl Vm {
             };
 
             self.exit_count += 1;
+            let (kind, addr): (&'static str, u64) = match &exit {
+                VcpuExit::IoOut(p, _) => ("out", *p as u64),
+                VcpuExit::IoIn(p, _) => ("in", *p as u64),
+                VcpuExit::MmioRead(a, _) => ("mmio-r", *a),
+                VcpuExit::MmioWrite(a, _) => ("mmio-w", *a),
+                VcpuExit::Intr => ("intr", 0),
+                _ => ("other", 0),
+            };
+            probe_ring.push_back((started.elapsed().as_micros(), kind, addr));
+            if probe_ring.len() > 16 {
+                probe_ring.pop_front();
+            }
 
             let action = match exit {
                 // KVM_EXIT_IO, both directions: a device behind an I/O port.
@@ -718,9 +740,16 @@ impl Watchdog {
                         // owned by a stack frame on that thread, and its Drop
                         // stops and joins this thread before that frame returns.
                         unsafe { libc::pthread_kill(vcpu_thread, kick_signal()) };
-                        thread::sleep(Duration::from_millis(20));
-                    } else {
+                        if std::env::var_os("PROBE_OLD_WATCHDOG").is_some() {
+                            thread::sleep(Duration::from_millis(20));
+                        } else {
+                            // PROBE fix: parked, so Drop can wake it at once.
+                            thread::park_timeout(Duration::from_millis(20));
+                        }
+                    } else if std::env::var_os("PROBE_OLD_WATCHDOG").is_some() {
                         thread::sleep((deadline - now).min(Duration::from_millis(20)));
+                    } else {
+                        thread::park_timeout((deadline - now).min(Duration::from_millis(20)));
                     }
                 }
             })
@@ -734,7 +763,10 @@ impl Drop for Watchdog {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
+            let t = Instant::now();
+            handle.thread().unpark();
             let _ = handle.join();
+            eprintln!("PROBE watchdog_join_us={}", t.elapsed().as_micros());
         }
     }
 }

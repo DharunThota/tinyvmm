@@ -74,6 +74,8 @@ struct Args {
     timeout: Option<Duration>,
     snapshot: Option<PathBuf>,
     snapshot_on: String,
+    /// PROBE (e4-model-gap): snapshot at this host time, via the deadline kick.
+    snapshot_at: Option<Duration>,
     restore: Option<PathBuf>,
     genid_no_bump: bool,
     no_hw_rng: bool,
@@ -103,6 +105,7 @@ fn parse_args() -> Result<Args, String> {
         timeout: None,
         snapshot: None,
         snapshot_on: DEFAULT_SNAPSHOT_MARKER.to_string(),
+        snapshot_at: None,
         restore: None,
         genid_no_bump: false,
         no_hw_rng: false,
@@ -133,6 +136,10 @@ fn parse_args() -> Result<Args, String> {
                 args.timeout = Some(Duration::from_secs(secs));
             }
             "--snapshot" => args.snapshot = Some(value()?.into()),
+            "--snapshot-at" => {
+                let ms: u64 = value()?.parse().map_err(|_| "--snapshot-at takes milliseconds")?;
+                args.snapshot_at = Some(Duration::from_millis(ms));
+            }
             "--snapshot-on" => {
                 args.snapshot_on = value()?;
                 if args.snapshot_on.is_empty() {
@@ -307,8 +314,17 @@ fn run(args: Args) -> Result<StopReason, Box<dyn std::error::Error>> {
         BarrierRuntime::start(barrier_state, resume, restored.unwrap_or_default(), ready_sink, report)?;
     bus = bus.with_barrier(barrier_handle.clone());
 
-    let policy = RunPolicy { max_exits: None, deadline: args.timeout };
+    let policy = RunPolicy { max_exits: None, deadline: args.snapshot_at.or(args.timeout) };
     let result = vm.run_with(&policy, &mut bus);
+    // PROBE (e4-model-gap): a host-timed snapshot is the deadline kick.
+    let result = match (result, args.snapshot_at) {
+        (Err(vmm_core::Error::Timeout { .. }), Some(at)) => Ok(vmm_core::RunStats {
+            exit_count: 0,
+            stop_reason: StopReason::SnapshotRequested,
+            elapsed: at,
+        }),
+        (r, _) => r,
+    };
     // PROBE (e4-model-gap): guest TSC the moment the run loop returned.
     if args.snapshot.is_some() {
         eprintln!("PROBE stop_tsc={}", vm.probe_guest_tsc().0);
