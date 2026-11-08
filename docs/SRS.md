@@ -17,6 +17,7 @@
 | 1.1 | 30 Oct 2026 | Scope narrowed to a single contribution (S1). A3, virtio and lazy restore moved to future work. Novelty claim corrected against prior art. Evaluation redesigned. Details below. |
 | 1.2 | 4 Nov 2026 | FR-6.6: the demonstrator is dynamically linked, not static. An `LD_PRELOAD` shim (FR-6.5) cannot attach to a static binary, so v1.1 contradicted itself. The guest initramfs therefore carries a dynamic loader and libc, copied from the build host's glibc, whose version is recorded in `docs/STATUS.md`. The agent (FR-6.4) stays static. |
 | 1.3 | 5 Nov 2026 | M7 design (`docs/plans/m7-barrier-design.md`, approved 5 Nov). FR-6.6 gains an *asynchronous* consumer (`ticketd`): a per-call shim is safe from the instant of resume, so the barrier only makes a difference for state refreshed after the change is noticed, and the §8 demo shows the barrier with such a consumer. FR-7.2's port is 0x0f40, announced on the kernel command line. E4 fixes the refresh time to 0 (it measures the barrier mechanism) and randomizes the snapshot phase; restore time is state install plus a copy-on-write mapping, not a RAM copy. |
+| 1.4 | 8 Nov 2026 | Factual corrections before the final report. §1.2: VMClock added to what ships (a userspace-mappable `vm_generation_counter` with `poll()`, merged in Linux 7.0 per Firecracker's documentation); AES-GCM nonce reuse stated precisely; "reached v7" applies to the SysGenId series only; kernel-level collisions qualified by the CRNG's self-heal (measured in E3); the agent's reseed recipe credited to Firecracker's documentation. §1.5: the "first" claims are stated as "to our knowledge". |
 
 **What changed in 1.1, and why:**
 
@@ -41,22 +42,25 @@ Fast restore (lazy restore and trace-guided prefetch, formerly A3) is **future w
 
 ### 1.2 Motivation and Research Context
 
-When N virtual machines are cloned from one snapshot, each resumes with byte-identical memory: the kernel CSPRNG state, cached userspace PRNG pools, session keys, nonces, UUIDs. A CSPRNG is deterministic, so two clones generate identical cryptographic material. For nonce-based schemes this is a total break rather than a weakening: two ECDSA signatures with the same key and the same nonce reveal the private key, and a repeated AES-GCM nonce reveals the plaintext. The problem is twenty years old. Garfinkel and Rosenblum named it (HotOS 2005), Ristenpart and Yilek recovered real TLS and DSA keys from reset VMs (NDSS 2010), and Everspaugh et al. measured the Linux RNG under snapshot resume (IEEE S&P 2014).
+When N virtual machines are cloned from one snapshot, each resumes with byte-identical memory: the kernel CSPRNG state, cached userspace PRNG pools, session keys, nonces, UUIDs. A CSPRNG is deterministic, so two clones generate identical cryptographic material. For nonce-based schemes this is a total break rather than a weakening: two ECDSA signatures with the same key and the same nonce reveal the private key, and reusing an AES-GCM nonce under one key leaks the XOR of the two plaintexts and lets an attacker forge messages. The problem is twenty years old. Garfinkel and Rosenblum named it (HotOS 2005), Ristenpart and Yilek recovered real TLS and DSA keys from reset VMs (NDSS 2010), and Everspaugh et al. measured the Linux RNG under snapshot resume (IEEE S&P 2014).
 
 It is structurally in tension with why snapshots exist. Snapshot-and-clone is how serverless platforms cut cold-start latency. The faster a clone resumes, and the wider the fleet fans out, the less time any reseed has to finish before the clone serves traffic.
 
 **What already ships:**
 
 - **VMGENID** (Microsoft specification, 2012; Linux `drivers/virt/vmgenid.c`, 5.18; Firecracker ships the device). The hypervisor changes a value on restore and the kernel calls `add_vmfork_randomness()` to reseed its CSPRNG. This fixes the **kernel pool**.
+- **VMClock** (UAPI-group specification). Its `vm_generation_counter` changes on every restore from a snapshot; userspace can `mmap()` it and `poll()` the device for changes. Firecracker's documentation states that this support was merged in Linux 7.0 (and backported to Amazon Linux microVM kernels). This gives userspace a generation **signal**; it has no acknowledgement and no readiness barrier. (v1.4)
 - **The vDSO `getrandom()` generation counter** (Linux 6.11). Per-thread userspace state is invalidated when the kernel CRNG reseeds, and glibc 2.41+ routes `arc4random` through it. This fixes **that one path**.
 - **CRaC and AWS Lambda SnapStart.** Post-restore application callbacks, which are voluntary, per-runtime and opt-in.
-- **SysGenId and `MADV_WIPEONSUSPEND`** (Brooker et al., AWS, 2021). These proposed a userspace generation counter *with acknowledgement*, including a wait that lets a control plane confirm every consumer has reacted before routing traffic, and a way to erase marked pages before a snapshot. Both reached v7 on LKML. **Neither was merged.** Maintainers declined to expose the interface and to track acknowledgements inside the kernel.
+- **SysGenId and `MADV_WIPEONSUSPEND`** (Brooker et al., AWS, 2021). These proposed a userspace generation counter *with acknowledgement*, including a wait that lets a control plane confirm every consumer has reacted before routing traffic, and a way to erase marked pages before a snapshot. The SysGenId patch series reached v7 on LKML. **Neither was merged.** Maintainers declined to expose the interface and to track acknowledgements inside the kernel.
 
 **The gap this project addresses.** None of the shipping mechanisms:
 
 1. **covers consumers that do not participate.** OpenSSL's DRBG detects a *process* fork by comparing PIDs, and cloning a VM changes no PID inside it. A runtime PRNG seeded once at startup never asks again.
 2. **retracts secrets already derived.** A session key negotiated before the snapshot sits in every clone's memory, and no reseed can unmake it.
 3. **orders the reseed before the traffic.** Nothing guarantees reseeding finishes before the clone is declared ready. Firecracker's own documentation concedes "a race window between resuming vCPUs and Linux CSPRNG getting successfully re-seeded."
+
+(v1.4, from E3) On the pinned guest kernel the **kernel** CRNG heals itself: it reseeds from per-clone entropy at its first read once its seed is older than max(1 s, uptime/2), or 60 s after the first two minutes of uptime. Kernel-level collisions between clones are therefore bounded in time; collisions in userspace state and derived secrets are not. The agent's kernel reseed (`RNDADDENTROPY` then `RNDRESEEDCRNG`) is the recipe Firecracker's documentation recommends; it shrinks the kernel's window to one poll interval.
 
 This project **closes gap 3 and measures gaps 1 and 2.** SysGenId put the acknowledgement wait in the guest kernel, where one guest process can wait for others. That kernel does not own the signal that tells an orchestrator to route traffic, so it cannot hold that signal back. The VMM does own it: the VMM creates the clone and answers the control plane. The barrier therefore belongs in the VMM, and that is where this project puts it.
 
@@ -89,14 +93,15 @@ This project **closes gap 3 and measures gaps 1 and 2.** SysGenId put the acknow
 To be stated in the report and presentation before any question raises them.
 
 **Claimed:**
-- The first implementation of a SysGenId-style readiness barrier in an open VMM.
+- To our knowledge, the first implementation of a SysGenId-style readiness barrier in an open VMM.
 - Enforcement placed at the hypervisor boundary, which owns both the clone event and the outward-facing ready signal. SysGenId's wait was internal to the guest.
-- The first measurement of the barrier's cost.
+- To our knowledge, the first measurement of the barrier's cost.
 - Per-consumer mitigation coverage, measured rather than asserted.
 
 **Not claimed:**
 - The barrier idea (Brooker et al., 2021).
-- Hypervisor generation signalling (VMGENID; Firecracker ships it).
+- Hypervisor generation signalling (VMGENID; Firecracker ships it), including to userspace (VMClock).
+- The agent's kernel-reseed recipe (Firecracker's documentation).
 - Marking memory for erasure before a snapshot (`MADV_WIPEONSUSPEND`, same paper).
 - That userspace cannot learn of a fork (the vDSO `getrandom()` counter does exactly that for one path).
 - Lazy restore, trace-guided prefetch, or copy-on-write cloning (Catalyzer, REAP, FaaSnap, Firecracker).
@@ -341,7 +346,8 @@ Memory size is swept *downward* deliberately. As restore gets faster, the barrie
 - Ristenpart, T. and Yilek, S. *When Good Randomness Goes Bad: Virtual Machine Reset Vulnerabilities and Hedging Deployed Cryptography*, NDSS 2010
 - Everspaugh, A. et al. *Not-So-Random Numbers in Virtualized Linux and the Whirlwind RNG*, IEEE S&P 2014
 - `drivers/virt/vmgenid.c`, Linux >= 5.18; vDSO `getrandom()`, Linux >= 6.11
-- Firecracker, `docs/snapshotting/random-for-clones.md`
+- Firecracker, `docs/snapshotting/random-for-clones.md`; `docs/snapshotting/snapshot-support.md` (VMClock)
+- UAPI group, *VMClock: Efficient Time Synchronisation for Virtual Machines* (specification)
 - Ustiugov, D. et al. *Benchmarking, Analysis, and Optimization of Serverless Function Snapshots* (REAP), ASPLOS 2021 — future work
 - Ao, L. et al. *FaaSnap: FaaS Made Fast Using Snapshot-based VMs*, EuroSys 2022 — future work
 - Linux KVM API documentation, `Documentation/virt/kvm/api.rst`
