@@ -40,3 +40,13 @@ docs/presentation/latex/*.synctex.gz
 
 # Python bytecode
 __pycache__/
+
+# Final deck build artifacts (the PDF is kept; rebuild with latexmk -pdf final.tex)
+docs/presentation/final/*.aux
+docs/presentation/final/*.log
+docs/presentation/final/*.nav
+docs/presentation/final/*.out
+docs/presentation/final/*.snm
+docs/presentation/final/*.toc
+docs/presentation/final/*.fls
+docs/presentation/final/*.fdb_latexmk

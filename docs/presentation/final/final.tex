@@ -1,0 +1,817 @@
+% Snapshot-Safe MicroVM - final report / presentation (25 slides)
+% Same palette and components as docs/presentation/latex/proposal.tex.
+%
+%   latexmk -pdf final.tex          # or: pdflatex final.tex (twice)
+%
+% Every number on these slides comes from docs/STATUS.md and the CSVs in
+% bench/results/ (E3, E4); the E4 figures are included from bench/results.
+% Facts about other systems were checked against primary sources on 8 Nov 2026
+% (see docs/DESIGN.md §22 and prep-notes.md).
+
+\documentclass[aspectratio=169,11pt,t]{beamer}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{plex-sans}
+\usepackage{plex-mono}
+\renewcommand{\familydefault}{\sfdefault}
+
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{booktabs}
+\usepackage{array}
+
+% ---------------------------------------------------------------- palette ----
+\definecolor{ink}{HTML}{16202A}
+\definecolor{paper}{HTML}{F7F8F6}
+\definecolor{card}{HTML}{FFFFFF}
+\definecolor{cardborder}{HTML}{DDE2E0}
+\definecolor{muted}{HTML}{4A5568}
+\definecolor{footer}{HTML}{6A7179}
+\definecolor{safe}{HTML}{1D6E63}
+\definecolor{safelight}{HTML}{5FB3A5}
+\definecolor{washsafe}{HTML}{E6F0EE}
+\definecolor{danger}{HTML}{C2410C}
+\definecolor{dangerlight}{HTML}{E8A08A}
+\definecolor{washdanger}{HTML}{FDEEE6}
+\definecolor{ondark}{HTML}{B6C2CE}
+\definecolor{ondarkfaint}{HTML}{8A97A3}
+
+% ------------------------------------------------------------------ theme ----
+\usetheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamercolor{background canvas}{bg=paper}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{frametitle}{fg=ink,bg=}
+\setbeamercolor{itemize item}{fg=safe}
+\setbeamercolor{itemize subitem}{fg=safe}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamertemplate{itemize item}{\raisebox{0.18ex}{\scriptsize$\bullet$}}
+\setbeamertemplate{itemize subitem}{\raisebox{0.18ex}{\tiny$\circ$}}
+\setbeamersize{text margin left=10mm,text margin right=10mm}
+% slide numbers, bottom right
+\setbeamertemplate{footline}{\hfill{\color{footer}\scriptsize\insertframenumber\,/\,\inserttotalframenumber}\hspace{6mm}\vspace{3mm}}
+
+\newcommand{\darkframe}{%
+  \setbeamercolor{background canvas}{bg=ink}%
+  \setbeamercolor{normal text}{fg=paper}%
+  \usebeamercolor[fg]{normal text}}
+\newcommand{\slabel}[2]{{\color{#1}\footnotesize\bfseries\MakeUppercase{#2}}}
+\newcommand{\lead}[1]{{\color{muted}\small #1\par}\vspace{2mm}}
+\newcommand{\kicker}[1]{{\color{safe}\scriptsize\bfseries\MakeUppercase{#1}}\par\vspace{1mm}}
+
+\newenvironment{cardbox}[1][cardborder]{%
+  \begin{tikzpicture}\node[draw=#1,line width=0.4mm,fill=card,rounded corners=3mm,
+    inner sep=2.4mm,text width=\linewidth-5.8mm,align=left]\bgroup}%
+  {\egroup;\end{tikzpicture}}
+\newenvironment{darkbox}{%
+  \begin{tikzpicture}\node[fill=ink,rounded corners=3mm,
+    inner sep=2.4mm,text width=\linewidth-5.3mm,align=left,text=paper]\bgroup}%
+  {\egroup;\end{tikzpicture}}
+\newenvironment{rulebox}[1]{%
+  \def\rbrule{#1}%
+  \begin{tikzpicture}
+  \node[fill=card,inner sep=2.4mm,text width=\linewidth-6.8mm,align=left](RB)\bgroup}%
+  {\egroup;\draw[\rbrule,line width=1.6mm]([xshift=0.8mm]RB.north west)--([xshift=0.8mm]RB.south west);
+  \end{tikzpicture}}
+\newcommand{\deckfoot}[1]{\vfill{\color{footer}\scriptsize #1\par}\vspace{1mm}}
+
+\newcommand{\yes}{\textcolor{safe}{\textbf{distinct}}}
+\newcommand{\no}{\textcolor{danger}{\textbf{identical}}}
+
+\renewcommand{\arraystretch}{1.2}
+
+\title{Snapshot-Safe MicroVM}
+\author{Dharun Thota}
+\date{}
+
+\begin{document}
+
+% ============================================================ 1. TITLE ========
+{
+\darkframe
+\begin{frame}[plain]
+  \vfill
+  \slabel{safelight}{Final report}\\[5mm]
+  {\fontsize{30}{34}\selectfont\bfseries Snapshot-Safe MicroVM\par}\vspace{4mm}
+  {\color{ondark}\Large Hypervisor-enforced fork safety for cloned virtual machines\par}
+  \vspace{5mm}
+  {\color{danger}\rule{34mm}{1.2mm}}\\[5mm]
+  {\large\bfseries Dharun Thota}\\[1.5mm]
+  {\color{ondark}2026EET2401 $\cdot$ Cloud Computing $\cdot$ IIT Delhi}
+  \vfill
+  {\color{ondarkfaint}\ttfamily\scriptsize tinyvmm --- a virtual machine monitor built from scratch on Linux KVM\par}
+\end{frame}
+}
+
+% ===================================================== 2. MOTIVATION ==========
+\begin{frame}{Snapshots make serverless start fast}
+  \kicker{Introduction}
+  \lead{Booting is too slow for a request that is already waiting. Platforms boot once,
+  snapshot the warmed-up VM, and restore copies on demand (e.g.\ AWS Lambda SnapStart).}
+
+  \begin{center}
+  \resizebox{0.66\textwidth}{!}{%
+  \begin{tikzpicture}[font=\small,
+      box/.style={draw=cardborder,fill=card,line width=0.35mm,rounded corners=2mm,
+                  inner sep=2.6mm,align=center},
+      arr/.style={safe,line width=0.45mm,-{Latex[length=2.2mm,width=1.8mm]}}]
+    \node[box,text width=27mm] (boot) {\bfseries Boot once\\[1mm]{\color{muted}\scriptsize kernel, runtime,\\app warm-up}};
+    \node[box,text width=27mm,right=14mm of boot] (snap) {\bfseries Snapshot\\[1mm]{\color{muted}\scriptsize RAM + CPU +\\device state $\to$ file}};
+    \node[box,text width=27mm,right=14mm of snap,yshift=11mm] (c1) {\bfseries Clone 1};
+    \node[box,text width=27mm,right=14mm of snap] (c2) {\bfseries Clone 2};
+    \node[box,text width=27mm,right=14mm of snap,yshift=-11mm] (c3) {\bfseries Clone N};
+    \draw[arr] (boot) -- (snap);
+    \draw[arr] (snap.east) -- (c1.west);
+    \draw[arr] (snap) -- (c2);
+    \draw[arr] (snap.east) -- (c3.west);
+  \end{tikzpicture}}
+  \end{center}
+  \vspace{2mm}
+
+  \begin{columns}[T]
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{safe}{Why it is fast}\\[1.5mm]
+    \footnotesize Restore installs saved state instead of booting. Here, a 256\,MiB clone
+    restores in about 2--3\,ms, RAM mapped copy-on-write.
+  \end{cardbox}
+  \column{0.48\textwidth}
+  \begin{cardbox}[danger]
+    \slabel{danger}{The catch}\\[1.5mm]
+    \footnotesize Every clone resumes with byte-identical memory, including every
+    random-number generator's state.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% ======================================================== 3. PROBLEM ==========
+\begin{frame}{Clones share memory. Memory holds secrets.}
+  \lead{A software random-number generator is deterministic: same state, same output.}
+
+  \begin{center}
+  \resizebox{0.9\textwidth}{!}{%
+  \begin{tikzpicture}[x=1mm,y=1mm,font=\scriptsize]
+    \fill[washdanger] (42,-3.5) rectangle (115,5.5);
+    \draw[danger,dashed,line width=0.35mm,rounded corners=1mm] (42,-3.5) rectangle (115,5.5);
+    \node[danger,font=\scriptsize\bfseries] at (78.5,8.5) {RESIDUAL UNSAFE WINDOW};
+    \draw[ink,line width=0.45mm,-{Latex[length=2.2mm,width=1.8mm]}] (5,1) -- (150,1);
+    \fill[ink] (15,1) circle (1.15); \fill[danger] (45,1) circle (1.15);
+    \fill[ink] (80,1) circle (1.15); \fill[safe] (112,1) circle (1.15);
+    \node[below right,text width=29mm,align=left,inner sep=0,text=muted] at (10,-6)
+      {{\color{ink}\bfseries t0} --- restore};
+    \node[below right,text width=29mm,align=left,inner sep=0,text=muted] at (40,-6)
+      {{\color{danger}\bfseries t1} --- declared ready, traffic arrives};
+    \node[below right,text width=29mm,align=left,inner sep=0,text=muted] at (75,-6)
+      {{\color{ink}\bfseries t2} --- kernel pool reseeded};
+    \node[below right,text width=29mm,align=left,inner sep=0,text=muted] at (107,-6)
+      {{\color{safe}\bfseries t3} --- applications refreshed};
+  \end{tikzpicture}}
+  \end{center}
+
+  \begin{columns}[T]
+  \column{0.5\textwidth}
+  \begin{cardbox}
+    \slabel{muted}{Measured in this project}\\[1.5mm]
+    \footnotesize\ttfamily restore 1  ticket key c87dc9aa\dots\\
+    restore 2  ticket key c87dc9aa\dots\\
+    restore 3  ticket key c87dc9aa\dots\\[1mm]
+    {\sffamily\color{danger}\bfseries identical} {\sffamily\color{muted}--- three clones of one snapshot, before refresh}
+  \end{cardbox}
+  \column{0.46\textwidth}
+  \begin{cardbox}[danger]
+    \slabel{danger}{Why it matters}\\[1.5mm]
+    \footnotesize Two ECDSA signatures with one key and one nonce reveal the private key.
+    Reusing an AES-GCM nonce leaks the XOR of the plaintexts and allows forgery.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% ================================================= 4. PROBLEM DEFINITION ======
+\begin{frame}{Problem definition}
+  \begin{darkbox}
+    \slabel{safelight}{Research question}\\[2mm]
+    {\normalsize\bfseries Where should snapshot fork-safety enforcement live, and what does
+    enforcement cost?}
+  \end{darkbox}
+  \vspace{3mm}
+
+  \begin{columns}[T]
+  \column{0.6\textwidth}
+  \kicker{What shipping mitigations do not do}
+  \footnotesize
+  \begin{itemize}\setlength{\itemsep}{1mm}
+    \item[1.] Reach consumers that do not participate: a PRNG seeded once; OpenSSL,
+      whose fork check compares process IDs, which a VM clone does not change
+    \item[2.] Retract a secret derived before the snapshot
+    \item[3.] \textbf{Order the refresh before the traffic}: nothing makes the clone wait
+      until its consumers have refreshed before it is declared ready
+  \end{itemize}
+  \column{0.36\textwidth}
+  \begin{cardbox}
+    \slabel{safe}{This project}\\[1.5mm]
+    \footnotesize Closes gap 3 with a readiness barrier in the VMM; measures gaps 1 and 2.\\[1.5mm]
+    \slabel{muted}{Threat model}\\[1mm]
+    \footnotesize Hygiene, not an attack: any client that talks to two clones and compares
+    their output.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% =================================================== 5. RELATED WORK I ========
+\begin{frame}{A twenty-year-old problem}
+  \kicker{Related work}
+  \lead{The failure is well documented; making restore fast is a separate line of work.}
+  \begin{columns}[T]
+  \column{0.48\textwidth}
+  \begin{cardbox}[danger]
+    \slabel{danger}{The problem}\\[2mm]
+    \footnotesize
+    \textbf{Garfinkel \& Rosenblum}, HotOS 2005 --- \textit{When Virtual Is Harder Than
+    Real}: VM snapshots and rollback break the assumption that randomness is fresh.\\[2mm]
+    \textbf{Ristenpart \& Yilek}, NDSS 2010 --- VM reset vulnerabilities: real TLS and DSA
+    key compromise from reused randomness.\\[2mm]
+    \textbf{Everspaugh et al.}, IEEE S\&P 2014 --- the Linux RNG measured under snapshot
+    resume; the Whirlwind RNG.
+  \end{cardbox}
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{muted}{Making restore fast (context, not claimed)}\\[2mm]
+    \footnotesize
+    \textbf{Catalyzer}, ASPLOS 2020 --- initialization-less booting from checkpoints.\\[2mm]
+    \textbf{REAP}, ASPLOS 2021 --- record a restore's working set, prefetch it next time.\\[2mm]
+    \textbf{FaaSnap}, EuroSys 2022 --- faster snapshot-based FaaS restores.\\[2mm]
+    {\color{muted}The faster restore gets, the larger a fixed fork-safety cost is relative to it.}
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% ================================================== 6. RELATED WORK II ========
+\begin{frame}{What ships today, and what each covers}
+  \kicker{Related work}
+  \scriptsize
+  \renewcommand{\arraystretch}{1.1}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{38mm}>{\raggedright\arraybackslash}p{54mm}>{\raggedright\arraybackslash}p{38mm}@{}}
+    \toprule
+    {\color{footer}\bfseries MECHANISM} & {\color{footer}\bfseries WHAT IT DOES} & {\color{footer}\bfseries WHAT IT LEAVES}\\
+    \midrule
+    \textbf{VM Generation ID}\newline{\color{muted}Microsoft 2012; Linux vmgenid $\geq$ 5.18; Firecracker} &
+      Hypervisor changes an ID on restore; the guest kernel reseeds its CRNG &
+      Userspace state; a race between resume and the reseed\\
+    \textbf{vDSO \texttt{getrandom()}}\newline{\color{muted}Linux $\geq$ 6.11; glibc $\geq$ 2.41} &
+      Userspace fast path invalidated when the kernel reseeds &
+      That one path only\\
+    \textbf{VMClock}\newline{\color{muted}UAPI spec; \texttt{poll()} in Linux 7.0} &
+      A \texttt{vm\_generation\_counter} userspace can map and poll &
+      A signal only: no acknowledgement, no gate\\
+    \textbf{CRaC, Lambda SnapStart} &
+      Post-restore hooks in the language runtime &
+      Opt-in, per runtime\\
+    \bottomrule
+  \end{tabular}
+  \vspace{2mm}
+
+  \begin{rulebox}{danger}
+    \footnotesize Firecracker's documentation: VMGenID ``leaves a \textbf{race window}
+    between resuming vCPUs and Linux CSPRNG getting successfully re-seeded.''
+  \end{rulebox}
+\end{frame}
+
+% ================================================= 7. RELATED WORK III ========
+\begin{frame}{The paper that owns this space --- and the gap}
+  \kicker{Related work}
+  \begin{darkbox}
+    {\small\bfseries Restoring Uniqueness in MicroVM Snapshots}\quad
+    {\color{ondark}\scriptsize Brooker et al., AWS, 2021}\\[1.5mm]
+    {\color{ondark}\scriptsize Proposes \textbf{SysGenId}, a userspace generation counter
+    \emph{with acknowledgement}, and \texttt{MADV\_WIPEONSUSPEND}. SysGenId reached v7 on
+    LKML; {\color{dangerlight}\bfseries neither was merged.}}\\[1.5mm]
+    {\scriptsize\itshape \S3.3: ``\dots\ intended for serverless and container control planes,
+    which want to confirm that all application code has detected and reacted to the new
+    SysGenId before sending an invoke.''}
+  \end{darkbox}
+  \vspace{1mm}
+  \begin{columns}[T]
+  \column{0.5\textwidth}
+  \begin{rulebox}{danger}
+    \slabel{danger}{The gap}\\[1.5mm]
+    \scriptsize SysGenId's wait was inside the guest kernel, which does not own the signal
+    that sends traffic to the clone. The VMM does.
+  \end{rulebox}
+  \column{0.46\textwidth}
+  \begin{cardbox}
+    \slabel{safe}{Claimed}\\[1mm]
+    \scriptsize To our knowledge: first in an open VMM; first cost measurement.\\[0.5mm]
+    \slabel{muted}{Not claimed}\\[0.5mm]
+    \scriptsize The barrier idea; generation signals; the reseed recipe; an attack.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% ============================================================ 8. METHOD =======
+\begin{frame}{Method: put the gate where the ready signal is}
+  \kicker{Method}
+  \lead{tinyvmm, a VMM written from scratch on KVM, owns both the clone event and the
+  clone's ready signal --- so it can hold the signal back.}
+  \begin{center}
+  \resizebox{\textwidth}{!}{%
+  \begin{tikzpicture}[font=\scriptsize,
+      party/.style={draw=cardborder,fill=card,line width=0.35mm,rounded corners=2mm,
+                    inner sep=3mm,text width=32mm,align=left}]
+    \node[party] (orc) at (0,0)
+      {{\small\bfseries Control plane}\\[1.5mm]{\color{muted}routes traffic only after
+       the ready line}};
+    \node[fill=ink,rounded corners=2mm,inner sep=4mm,text width=50mm,align=left,
+          text=paper,right=34mm of orc] (vmm)
+      {{\large\bfseries tinyvmm}\\[2mm]{\color{ondark}
+       $\bullet$~KVM setup, Linux boot, vCPU loop\\[0.6mm]
+       $\bullet$~Snapshot / restore / copy-on-write clone\\[0.6mm]
+       {\color{paper}$\bullet$~Generation-ID page (MMIO 0xd0000000)}\\[0.6mm]
+       {\color{paper}$\bullet$~Watcher registry (in the snapshot)}\\[0.6mm]
+       {\color{paper}$\bullet$~Barrier on port 0x0f40: strict / timeout / off}}};
+    \node[party,right=34mm of vmm] (gst)
+      {{\small\bfseries Guest watchers}\\[1.5mm]{\color{muted}agent: reseeds the kernel\\
+       ticketd: refreshes its keys}};
+    \draw[safe,line width=0.4mm,-{Latex[length=2mm,width=1.6mm]}]
+      ([yshift=6mm]vmm.east) -- node[above,text=safe,font=\scriptsize\bfseries,align=center]
+      {1 $\cdot$ read\\generation} ([yshift=6mm]gst.west);
+    \draw[safe,line width=0.4mm,-{Latex[length=2mm,width=1.6mm]}]
+      ([yshift=-7mm]gst.west) -- node[below,text=safe,font=\scriptsize\bfseries,align=center]
+      {2 $\cdot$ ack-\\nowledge} ([yshift=-7mm]vmm.east);
+    \draw[danger,line width=0.4mm,-{Latex[length=2mm,width=1.6mm]}]
+      (vmm.west) -- node[above,text=danger,font=\scriptsize\bfseries,align=center]
+      {3 $\cdot$ ready,\\gated on 2} (orc.east);
+  \end{tikzpicture}}
+  \end{center}
+  \vspace{2mm}
+  \begin{rulebox}{safe}
+    \footnotesize The barrier withholds the \textbf{signal}, not the traffic: the control
+    plane waits for it, as in SysGenId's model.
+  \end{rulebox}
+\end{frame}
+
+% ===================================================== 9. METHOD: VMM =========
+\begin{frame}{Building a VMM on KVM}
+  \kicker{Method}
+  \begin{columns}[T]
+  \column{0.52\textwidth}
+  \small
+  \begin{itemize}\setlength{\itemsep}{1.4mm}
+    \item \textbf{KVM loop:} set up state, \texttt{KVM\_RUN}, handle the exit (port I/O,
+      MMIO), repeat
+    \item \textbf{Linux 5.10 booted directly in 64-bit mode}, no firmware: kernel ELF,
+      zero page, e820 map, page tables, GDT, registers --- per the kernel's boot protocol
+    \item \textbf{In-kernel} PIC, IOAPIC, LAPIC and PIT; \textbf{userspace}: 16550A UART,
+      keyboard-controller reset, generation page, barrier port
+    \item One vCPU; no PCI, no ACPI, no virtio
+  \end{itemize}
+  \column{0.44\textwidth}
+  \begin{cardbox}[danger]
+    \slabel{danger}{Rule: no silent hangs}\\[1.5mm]
+    \footnotesize Every unhandled exit and every deadline ends in a register dump
+    (exit reason, RIP, CR0/CR3/CR4, EFER, stack). Every guest, test and script wait has a
+    timeout.
+  \end{cardbox}
+  \vspace{2mm}
+  \begin{cardbox}
+    \slabel{muted}{Code}\\[1.5mm]
+    \footnotesize Rust workspace; \texttt{unsafe} confined to \texttt{vmm-core}; pure state
+    machines (UART, snapshot format, barrier) unit-tested without a VM.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% ================================================ 10. METHOD: SNAPSHOT ========
+\begin{frame}{Snapshot, restore, clone}
+  \kicker{Method}
+  \begin{columns}[T]
+  \column{0.5\textwidth}
+  \small
+  \begin{itemize}\setlength{\itemsep}{1.3mm}
+    \item \textbf{Captured:} registers, special registers, FPU (XSAVE), all saveable MSRs,
+      LAPIC, pending events, CPUID, PIC/IOAPIC, PIT, clock, UART, generation + watchers
+    \item \textbf{Consistent:} the pending exit is completed first
+      (\texttt{immediate\_exit})
+    \item \textbf{Restore order} matters: CPUID first, PIT last
+    \item \textbf{Clone} = the file's RAM mapped \texttt{MAP\_PRIVATE}: pages shared until
+      written
+  \end{itemize}
+  \column{0.46\textwidth}
+  \begin{cardbox}
+    \slabel{muted}{File format v1}\\[1.5mm]
+    \scriptsize\ttfamily
+    "TVMMSNAP" $\cdot$ version $\cdot$ CRC-32\\
+    section table (tag, offset, length)\\
+    REGS SREGS XSAVE MSRS LAPIC \dots\\
+    UART GENID\\
+    -- page-aligned --\\
+    RAM image (zero pages = holes)
+  \end{cardbox}
+  \vspace{2mm}
+  \begin{cardbox}[safe]
+    \slabel{safe}{Measured (M3)}\\[1.5mm]
+    \footnotesize Restore 2--7\,ms; a 256\,MiB guest is a $\sim$35\,MB file;
+    8 clones used 165\,MiB RSS but 22.7\,MiB PSS in total.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% ============================================== 11. METHOD: GENERATION ========
+\begin{frame}{The generation signal and in-guest mitigations}
+  \kicker{Method}
+  \begin{columns}[T]
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{safe}{Generation-ID page}\\[1.5mm]
+    \footnotesize Read-only page at \texttt{0xd0000000}: \textbf{generation} (1 at boot, +1
+    per restore) and a 128-bit \textbf{UUID}, fresh host randomness per restore.
+  \end{cardbox}
+  \vspace{2mm}
+  \begin{cardbox}
+    \slabel{safe}{Reseed shim (\texttt{LD\_PRELOAD})}\\[1.5mm]
+    \footnotesize Interposes \texttt{random}/\texttt{rand}; on every call, reseeds from the
+    UUID if the generation moved. Never uses the PID.
+  \end{cardbox}
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{safe}{Guest agent (watcher 1)}\\[1.5mm]
+    \footnotesize Polls every 10\,ms. On a change: UUID to \texttt{/dev/urandom},
+    \texttt{RNDADDENTROPY}, \texttt{RNDRESEEDCRNG} (Firecracker's documented recipe).
+    Acknowledges only after the reseed succeeds.
+  \end{cardbox}
+  \vspace{2mm}
+  \begin{rulebox}{danger}
+    \footnotesize The 5.10 guest has neither ACPI nor a vmgenid driver: the agent drives
+    every kernel reseed.
+  \end{rulebox}
+  \end{columns}
+\end{frame}
+
+% ================================================= 12. METHOD: BARRIER ========
+\begin{frame}{The readiness barrier}
+  \kicker{Method}
+  \begin{columns}[T]
+  \column{0.52\textwidth}
+  \footnotesize
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{30mm}>{\raggedright\arraybackslash}p{38mm}@{}}
+    \toprule
+    {\color{footer}\bfseries GUEST, PORT 0x0f40} & {\color{footer}\bfseries MEANING}\\
+    \midrule
+    \texttt{inl} & register; returns the id\\
+    \texttt{outl(id<<24 | gen)} & acknowledge a generation\\
+    \texttt{outl(id<<24)} & deregister\\
+    \bottomrule
+  \end{tabular}
+  \vspace{1mm}
+  \scriptsize
+  \begin{itemize}\setlength{\itemsep}{0.6mm}
+    \item Registry saved in the snapshot: after a restore, each watcher owes an
+      acknowledgement
+    \item \textbf{strict}: ready once all acknowledged $\cdot$ \textbf{timeout:T}: or at T
+      $\cdot$ \textbf{off}: at resume
+    \item Pure state machine; host monotonic clock only
+  \end{itemize}
+  \column{0.44\textwidth}
+  \begin{cardbox}
+    \slabel{muted}{The ready line (--ready-fd)}\\[1.5mm]
+    \scriptsize\ttfamily ready generation=2 mode=strict\\ release=all-acknowledged\\
+    resume\_to\_ready\_us=\dots{} watchers=2
+  \end{cardbox}
+  \vspace{2mm}
+  \begin{cardbox}[danger]
+    \slabel{danger}{Residual unsafe window}\\[1.5mm]
+    \footnotesize Ready $\to$ last acknowledgement: reachable, not yet unique. Zero in
+    strict mode; a lower bound on exposure.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% ================================================ 13. METHOD: PROCESS =========
+\begin{frame}{How it was built and verified}
+  \kicker{Method}
+  \begin{columns}[T]
+  \column{0.5\textwidth}
+  \scriptsize
+  \begin{tabular}{@{}l>{\raggedright\arraybackslash}p{52mm}@{}}
+    \toprule
+    {\color{footer}\bfseries ID} & {\color{footer}\bfseries ACCEPTANCE CRITERION (all met)}\\
+    \midrule
+    M0 & hand-assembled guest code; port write observed\\
+    M6L & forked processes identical; shim makes them distinct\\
+    M1 & Linux boots to a shell over the serial port\\
+    M3 & mid-session restore intact; N concurrent clones\\
+    M6 & N clones identical before mitigation, distinct after\\
+    \textbf{\color{safe}M7} & \textbf{\color{safe}ready withheld until all acknowledge; cost measured}\\
+    \bottomrule
+  \end{tabular}
+  \column{0.46\textwidth}
+  \small
+  \begin{itemize}\setlength{\itemsep}{1.3mm}
+    \item \textbf{107 tests}, all unprivileged; acceptance tests drive the real binary
+      with the real guest
+    \item \textbf{Mutation checks}: each likely bug introduced on purpose to confirm a test
+      fails
+    \item \textbf{Experiments}: CSV only, $\geq$10 runs, plots generated from the CSVs
+      (\texttt{bench/run-all.sh})
+  \end{itemize}
+  \end{columns}
+\end{frame}
+
+% ========================================================= 14. RESULTS ========
+\begin{frame}{The vulnerability and the fix, inside VMs}
+  \kicker{Results and findings}
+  {\color{muted}\footnotesize\texttt{forksafety.sh}: one snapshot, 4 clones, 2 no-bump controls.\par}
+  \footnotesize
+  \begin{center}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{72mm}>{\raggedright\arraybackslash}p{62mm}@{}}
+    \toprule
+    {\color{footer}\bfseries IN EACH CLONE} & {\color{footer}\bfseries ACROSS CLONES}\\
+    \midrule
+    PRNG seeded before the snapshot, no mitigation & \no{}: bytes, UUID, nonce, 4 of 4\\
+    Same program with the shim & \yes{} in all 4\\
+    Shim, generation not bumped (control) & \no{}: the fix needs the generation signal\\
+    Agent's kernel reseed & every clone, $\sim$0.3\,ms; never in a control\\
+    Secret derived before the snapshot & \no{} everywhere\\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+  \begin{rulebox}{danger}
+    \footnotesize A shim that reseeds from the \textbf{PID} leaves all clones identical: a VM
+    clone keeps its parent's PIDs.
+  \end{rulebox}
+\end{frame}
+
+% ================================================ 15. RESULTS: BARRIER ========
+\begin{frame}{The barrier, live}
+  \kicker{Results and findings}
+  \lead{\texttt{ticketd} refreshes its session-ticket key 500\,ms after a generation
+  change. Each clone gets a request the moment it reports ready.}
+  \footnotesize
+  \begin{center}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    {\color{footer}\bfseries 4 CLONES EACH} & {\color{footer}\bfseries BARRIER OFF} & {\color{footer}\bfseries BARRIER STRICT}\\
+    \midrule
+    Ready signal after resume & 0\,ms & $\approx$502\,ms\\
+    Ticket key served at ready & \no{} in all 4 & \yes{} in all 4\\
+    State served & the snapshot's (generation 1) & refreshed (generation 2)\\
+    Residual unsafe window & $\approx$502\,ms & {\color{safe}\bfseries 0}\\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+  \vspace{3mm}
+  \begin{columns}[T]
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{muted}{Timeout mode}\\[1.5mm]
+    \footnotesize Released at the deadline, naming the watcher that had not acknowledged.
+  \end{cardbox}
+  \column{0.48\textwidth}
+  \begin{cardbox}[danger]
+    \slabel{danger}{Only as sound as its watchers}\\[1.5mm]
+    \footnotesize A \texttt{ticketd} that acknowledges \emph{before} refreshing lets the
+    barrier release in $\sim$4\,ms with stale state.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% ===================================================== 16. RESULTS: E3 ========
+\begin{frame}{E3: which consumers do today's mitigations reach?}
+  \kicker{Results and findings}
+  \lead{Two clones per snapshot, 10 runs per column, a fresh snapshot each run. Every cell
+  was unanimous across its 10 runs.}
+  \footnotesize
+  \begin{center}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{50mm}lll@{}}
+    \toprule
+    {\color{footer}\bfseries CONSUMER} & {\color{footer}\bfseries NO MITIGATION} & {\color{footer}\bfseries KERNEL RESEED} & {\color{footer}\bfseries + SHIM}\\
+    \midrule
+    \texttt{getrandom()} syscall & \no & \yes & \yes\\
+    \texttt{getrandom()} via vDSO & n/a & n/a & n/a\\
+    glibc \texttt{arc4random} & \no & \yes & \yes\\
+    OpenSSL \texttt{RAND\_bytes} & \no & \no & \no\\
+    PRNG seeded at startup & \no & \no & \yes\\
+    Secret derived before the snapshot & \no & \no & \no\\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+  \deckfoot{vDSO getrandom needs Linux $\geq$ 6.11; the guest runs 5.10.245, whose vDSO exports no getrandom (checked). Table generated from bench/results/e3\_coverage\_raw.csv.}
+\end{frame}
+
+% ============================================== 17. RESULTS: E3 MEANING =======
+\begin{frame}{What E3 tells us}
+  \kicker{Results and findings}
+  \begin{columns}[T]
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{safe}{The kernel heals itself --- eventually}\\[1.5mm]
+    \footnotesize Deterministic between reseeds, so clones match until the seed is older
+    than max(1\,s, uptime/2) (60\,s after two minutes up); then it reseeds from per-clone
+    entropy. The agent cuts this to one poll; without \texttt{RNDRESEEDCRNG}, clones stay
+    identical.
+  \end{cardbox}
+  \vspace{1mm}
+  \begin{cardbox}
+    \footnotesize \texttt{arc4random} tracks \texttt{getrandom()} in every run: not an
+    independent result.
+  \end{cardbox}
+  \column{0.48\textwidth}
+  \begin{cardbox}[danger]
+    \slabel{danger}{OpenSSL is reached by nothing here}\\[1.5mm]
+    \footnotesize OpenSSL 3's DRBG reseeds after a fork only when \texttt{getpid()}
+    changes, and a VM clone keeps its PIDs. It would have to become a watcher.
+  \end{cardbox}
+  \vspace{2mm}
+  \begin{rulebox}{safe}
+    \footnotesize Every row matched the SRS's prediction.
+  \end{rulebox}
+  \end{columns}
+\end{frame}
+
+% ===================================================== 18. RESULTS: E4 ========
+\begin{frame}{E4: what does the barrier cost?}
+  \kicker{Results and findings}
+  \vspace{-2mm}
+  \begin{center}
+    \includegraphics[width=0.93\textwidth]{../../../bench/results/e4_ready_delay.png}
+  \end{center}
+  \vspace{-2mm}
+  {\footnotesize 360 restores: watchers \{1,2,4,8\} $\times$ \{strict, timeout 5\,ms, off\}
+  $\times$ RAM \{256,128,64\}\,MiB, 10 runs each, host-timed random snapshots. Model: the
+  barrier waits for the last of k watchers' 10\,ms polls; its median is
+  10$\cdot$0.5\textsuperscript{1/k}\,ms.\par}
+\end{frame}
+
+% =============================================== 19. RESULTS: E4 TABLE =======
+\begin{frame}{E4 in numbers}
+  \kicker{Results and findings}
+  \footnotesize
+  \begin{center}
+  \begin{tabular}{@{}cccc@{}}
+    \toprule
+    {\color{footer}\bfseries WATCHERS} & {\color{footer}\bfseries STRICT: DELAY TO READY} &
+    {\color{footer}\bfseries MODEL (MEDIAN)} & {\color{footer}\bfseries OFF: UNSAFE WINDOW}\\
+    \midrule
+    1 & 3.0--5.8\,ms & 5.0\,ms & 2.8--5.8\,ms\\
+    2 & 5.6--8.4\,ms & 7.1\,ms & 5.0--7.7\,ms\\
+    4 & 5.9--8.0\,ms & 8.4\,ms & 5.4--8.1\,ms\\
+    8 & 9.7--13.3\,ms & 9.2\,ms + handling & 9.7--13.1\,ms\\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+  {\color{footer}\scriptsize Ranges are the medians at 256, 128 and 64\,MiB.\par}
+  \vspace{1mm}
+  \begin{columns}[T]
+  \column{0.32\textwidth}
+  \begin{cardbox}[safe]
+    \slabel{safe}{Restore}\\[1mm]
+    \footnotesize 2.2--3.4\,ms at every RAM size: RAM is mapped, not copied.
+  \end{cardbox}
+  \column{0.32\textwidth}
+  \begin{cardbox}
+    \slabel{muted}{Strict vs.\ restore}\\[1mm]
+    \footnotesize About 1--5$\times$ the restore time. Released a median 9\,µs after the
+    last acknowledgement: the cost is the poll interval.
+  \end{cardbox}
+  \column{0.32\textwidth}
+  \begin{cardbox}[danger]
+    \slabel{danger}{Timeout 5\,ms}\\[1mm]
+    \footnotesize Fires in 3--7 of 10 runs at 1 watcher, all 10 at 8, leaving windows of
+    4.6--7.1\,ms.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% =================================================== 20. RESIDUAL WINDOW ======
+\begin{frame}{The exposure the barrier removes}
+  \kicker{Results and findings}
+  \vspace{-2mm}
+  \begin{center}
+    \includegraphics[width=0.93\textwidth]{../../../bench/results/e4_unsafe_window.png}
+  \end{center}
+  \vspace{-2mm}
+  {\footnotesize With zero refresh time the window is milliseconds; with a realistic refresh
+  (500\,ms in the demo) the refresh dominates it. Strict mode makes it zero; timeout mode
+  bounds the wait, not the exposure.\par}
+\end{frame}
+
+% ===================================================== 21. FINDINGS ===========
+\begin{frame}{Findings along the way: four bugs, three discarded sweeps}
+  \kicker{Results and findings}
+  \footnotesize
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{42mm}>{\raggedright\arraybackslash}p{92mm}@{}}
+    \toprule
+    {\color{footer}\bfseries BUG} & {\color{footer}\bfseries CAUSE AND HOW IT WAS FOUND}\\
+    \midrule
+    Linux boot hung (M1) & Fast-strings MSR unset; contradictory CPU features made
+      \texttt{memmove} underflow. Found with a hardware write watchpoint.\\
+    Agent died on \texttt{ENODATA} (M6) & A clone restored before its CRNG was ready; now the
+      reseed is deferred, not fatal.\\
+    Stale timer after restore (E4) & \texttt{KVM\_SET\_PIT2} restarts the full count and KVM
+      exposes no remaining time; clones now take one immediate timer tick.\\
+    Snapshot clock up to 20\,ms ahead (E4) & A join slept up to 20\,ms between stopping the
+      guest and reading its TSC; clones' clocks jumped.\\
+    \bottomrule
+  \end{tabular}
+  \vspace{3mm}
+  \begin{rulebox}{safe}
+    \footnotesize E4 disagreed with its model three times; each time the cause was found
+    before the experiment changed. The final data matches the model.
+  \end{rulebox}
+\end{frame}
+
+% =================================================== 22. LIMITATIONS =========
+\begin{frame}{Limitations}
+  \kicker{Conclusion}
+  \begin{columns}[T]
+  \column{0.48\textwidth}
+  \small
+  \begin{itemize}\setlength{\itemsep}{1.3mm}
+    \item One vCPU, one host, one guest kernel (5.10.245): no vDSO getrandom, no ACPI vmgenid
+    \item Notification by polling (10\,ms) dominates the cost
+    \item Watchers must cooperate and acknowledge honestly; a dead watcher stalls strict
+      mode (reported every second, not silent)
+  \end{itemize}
+  \column{0.48\textwidth}
+  \small
+  \begin{itemize}\setlength{\itemsep}{1.3mm}
+    \item No mechanism retracts a secret derived before the snapshot
+    \item OpenSSL is not covered by the mitigations built here
+    \item Restore time excludes page faults (RAM is mapped lazily)
+    \item 10 runs per E4 point: medians carry sampling noise; the agreement with the model
+      is the robust result
+  \end{itemize}
+  \end{columns}
+\end{frame}
+
+% ==================================================== 23. CONCLUSION ==========
+\begin{frame}{Conclusion}
+  \kicker{Conclusion}
+  \begin{darkbox}
+    \slabel{safelight}{Where should enforcement live?}\\[1.5mm]
+    \footnotesize At the VMM: it both creates the clone and tells the control plane it is
+    ready, so it can hold that signal back. Barrier off: clones served identical keys after
+    being declared ready. Barrier on: they never did.
+  \end{darkbox}
+  \vspace{2mm}
+  \begin{columns}[T]
+  \column{0.48\textwidth}
+  \begin{cardbox}[safe]
+    \slabel{safe}{What does it cost?}\\[1.5mm]
+    \footnotesize Milliseconds: about the last watcher's poll interval, 3--13\,ms for 1--8
+    watchers here, or 1--5$\times$ a copy-on-write restore.
+  \end{cardbox}
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{muted}{What do mitigations reach?}\\[1.5mm]
+    \footnotesize Kernel reseeds reach kernel-backed consumers only. Userspace state needs
+    watchers; derived secrets need erasure before the snapshot.
+  \end{cardbox}
+  \end{columns}
+\end{frame}
+
+% =================================================== 24. FUTURE WORK ==========
+\begin{frame}{Future work}
+  \kicker{Future work}
+  \begin{columns}[T]
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{safe}{Make the barrier cheaper}\\[1.5mm]
+    \footnotesize Interrupt-driven notification (a guest driver, or VMClock's
+    \texttt{poll()}) instead of 10\,ms polling.\\[1.5mm]
+    Lazy restore (\texttt{userfaultfd}) and prefetch, where the barrier's fixed cost would
+    dominate --- and safety-aware prefetch that faults the watchers' pages first.
+  \end{cardbox}
+  \column{0.48\textwidth}
+  \begin{cardbox}
+    \slabel{safe}{Widen coverage}\\[1.5mm]
+    \footnotesize OpenSSL as a watcher; erasing marked secrets before a snapshot; newer guest
+    kernels (vDSO getrandom, VMClock); SMP guests; virtio devices.
+  \end{cardbox}
+  \end{columns}
+  \vspace{3mm}
+  \begin{rulebox}{safe}
+    \footnotesize Everything here is reproducible from the repository:
+    \texttt{cargo test} (no root), \texttt{scripts/forksafety.sh N},
+    \texttt{bench/run-all.sh}; design in \texttt{docs/DESIGN.md}.
+  \end{rulebox}
+\end{frame}
+
+% ======================================================== 25. THANKS ==========
+{
+\darkframe
+\begin{frame}[plain]
+  \vfill
+  {\fontsize{30}{34}\selectfont\bfseries Thank you\par}
+  \vspace{5mm}
+  {\color{danger}\rule{34mm}{1.2mm}}\\[6mm]
+  {\LARGE\bfseries Dharun Thota}\\[2.5mm]
+  {\color{ondark}\Large 2026EET2401}\\[2mm]
+  {\color{ondarkfaint}Cloud Computing $\cdot$ IIT Delhi}
+  \vfill
+\end{frame}
+}
+
+\end{document}

@@ -575,7 +575,7 @@ A static program started in the guest (`genid-agent &`). It polls the generation
 2. `RNDADDENTROPY` on `/dev/random`, crediting 128 bits;
 3. `RNDRESEEDCRNG`, forcing the CRNG to reseed now rather than at its next scheduled reseed.
 
-This is the recipe Firecracker's documentation recommends for guests without a VMGenID driver (`docs/snapshotting/random-for-clones.md`); it is not a contribution of this project. Step 3 is what matters: E3 showed that an agent which skips it leaves `getrandom()` identical across clones (§17.1). The guest kernel's own `vmgenid` driver would do this, but it is found through ACPI, which tinyvmm does not provide (SRS C2).
+This is the recipe Firecracker's documentation recommends for guests without a VMGenID driver (`docs/snapshotting/random-for-clones.md`); it is not a contribution of this project. Step 3 is what matters: E3 showed that an agent which skips it leaves `getrandom()` identical across clones (§17.1). A guest kernel's own `vmgenid` driver (Linux ≥ 5.18) would do this when notified through ACPI or a device tree; the pinned 5.10 guest has neither that driver nor ACPI (`CONFIG_ACPI` is off), so the agent drives every kernel reseed (SRS C2).
 
 If the kernel's CRNG is not yet initialized (possible on a guest without RDRAND/RDSEED snapshotted early in boot), `RNDRESEEDCRNG` fails with `ENODATA`. The agent then marks the reseed **deferred** and retries every poll until it succeeds; the UUID it already credited helps the initialization complete. "Reseeded" is logged, and acknowledged to the barrier, only once true.
 
@@ -814,7 +814,7 @@ How to read it:
 | 8 | 9.7-13.3 ms | 9.2 ms + handling | 9.7-13.1 ms |
 
 - Restore (metadata + KVM state; RAM mapped, not copied) takes 2.2-3.4 ms at every RAM size, so the strict barrier costs about 1-5× the restore itself.
-- The barrier releases within about 50 µs of the last acknowledgement; its cost is dominated by the poll interval.
+- The barrier releases a median of 8.5 µs after the last acknowledgement (at most 0.13 ms over the 120 strict runs); its cost is dominated by the poll interval.
 - `timeout:5` fires in 3-7 of 10 runs with one watcher and in all 10 with eight, leaving median windows of 4.6-7.1 ms at eight watchers.
 - With a realistic refresh time the refresh dominates: in the demo (500 ms refresh) the off-mode window is about 502 ms and strict releases about 502 ms after resume.
 
@@ -883,7 +883,7 @@ E3 first showed agent-less clones' kernel output as *distinct*, which looked lik
 
 **Limitations of what was built and measured:**
 
-- **One vCPU, one host, one guest kernel** (Linux 5.10.245). The vDSO `getrandom()` row of E3 is not applicable on this kernel, and the guest has no ACPI, so its own `vmgenid` driver never runs.
+- **One vCPU, one host, one guest kernel** (Linux 5.10.245). The vDSO `getrandom()` row of E3 is not applicable on this kernel, and the guest has neither ACPI nor a `vmgenid` driver.
 - **Notification is by polling** (10 ms), which dominates the barrier's cost. Interrupt-driven notification needs a guest kernel driver.
 - **Watchers must cooperate and acknowledge honestly.** A watcher that acknowledges before refreshing defeats the barrier; one that dies without deregistering stalls strict mode (reported, not silent).
 - **No mechanism can retract a secret derived before the snapshot.** The barrier only orders refresh before traffic.
