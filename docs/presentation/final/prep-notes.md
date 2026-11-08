@@ -1,13 +1,14 @@
 # Final presentation — prep notes
 
-For: the final report / presentation deck `docs/presentation/final/final.pdf` (25 slides; the report and the talk are the same deck).
+For: the final report / presentation deck `docs/presentation/final/final.pdf` (24 slides; the report and the talk are the same deck).
 Everything here was checked against the repository, `docs/STATUS.md`, the CSVs in `bench/results/`, and primary sources (see the last section) on 8 Nov 2026.
 
 ---
 
 ## How to use these notes
 
-- **Timing.** Aim for about 20 minutes plus questions. Budget: introduction and related work (slides 1–7) 5 min; method (8–13) 6 min; results (14–21) 7 min; conclusion (22–25) 2 min. If time is short, compress slides 9, 10 and 20 (one sentence each); never skip 15, 16 or 19.
+- **Timing.** Aim for about 20 minutes plus questions. Budget: introduction and related work (slides 1–7) 5 min; method (8–13) 6 min; results (14–20) 6.5 min; conclusion (21–24) 2.5 min. If time is short, compress slides 9, 10 and 20 (one sentence each); never skip 15, 16 or 19.
+- **Names to say aloud.** The slides use no internal IDs. Say "the coverage experiment" (not E3), "the cost experiment" (not E4), and describe stages by what they did ("the Linux boot stage", "the snapshot stage"), not M0–M7. Internal IDs and file names further down are for your reference only.
 - **Each slide below** has: *Say* (the talking points, in order), *Have ready* (numbers and facts you may be asked for), *If asked* (likely questions with accurate answers), and sometimes *Wording* (what to say, and what not to).
 - **The three sentences to land** if nothing else does:
   1. Every clone of a snapshot starts with identical random-number state, and today's mitigations reseed it only *after* the clone is already declared ready.
@@ -21,21 +22,21 @@ Everything here was checked against the repository, `docs/STATUS.md`, the CSVs i
 | What | Value | Source |
 |---|---|---|
 | Guest | Linux 5.10.245 (Firecracker CI build), BusyBox 1.35.0, 256 MiB default | `scripts/fetch-guest.sh` |
-| Boot to shell | ~0.2 s of guest time (`Run /init` at ~0.18 s) | M1 |
-| Restore (M3) | 2–7 ms; 256 MiB guest → ~35 MB snapshot file (sparse) | STATUS, M3 |
-| 8 clones | 165 MiB RSS vs 22.7 MiB PSS total | STATUS, M3 |
-| Restore (E4, final) | 2.2–3.4 ms at 64/128/256 MiB | `e4_barrier_summary.csv` |
-| Agent's kernel reseed | ~0.1–0.5 ms (median ~0.3 ms) | M6 demo |
-| Strict delay to ready, 1 / 2 / 4 / 8 watchers | 3.0–5.8 / 5.6–8.4 / 5.9–8.0 / 9.7–13.3 ms | E4 (medians across RAM sizes) |
+| Boot to shell | ~0.2 s of guest time (`Run /init` at ~0.18 s) | Linux boot stage |
+| Restore (snapshot stage) | 2–7 ms; 256 MiB guest → ~35 MB snapshot file (sparse) | STATUS, snapshot stage |
+| 8 clones | 165 MiB RSS vs 22.7 MiB PSS total | STATUS, snapshot stage |
+| Restore (cost experiment) | 2.2–3.4 ms at 64/128/256 MiB | `e4_barrier_summary.csv` |
+| Agent's kernel reseed | ~0.1–0.5 ms (median ~0.3 ms) | fork-safety demo |
+| Strict delay to ready, 1 / 2 / 4 / 8 watchers | 3.0–5.8 / 5.6–8.4 / 5.9–8.0 / 9.7–13.3 ms | cost experiment (medians across RAM sizes) |
 | Model (median of last of k 10 ms polls) | 5.0 / 7.1 / 8.4 / 9.2 ms | 10·0.5^(1/k) |
-| Off: residual unsafe window, 1 → 8 watchers | 2.8–5.8 ms → 9.7–13.1 ms | E4 |
+| Off: residual unsafe window, 1 → 8 watchers | 2.8–5.8 ms → 9.7–13.1 ms | cost experiment |
 | Barrier release after last acknowledgement | median 8.5 µs, max 0.13 ms (120 strict runs) | `e4_barrier_raw.csv` |
-| Strict delay ÷ restore time | ~1–5× (medians 1.1–4.8) | E4 |
-| Timeout 5 ms | fires 3–7/10 runs at 1 watcher, 10/10 at 8; windows 4.6–7.1 ms at 8 | E4 |
+| Strict delay ÷ restore time | ~1–5× (medians 1.1–4.8) | cost experiment |
+| Timeout 5 ms | fires 3–7/10 runs at 1 watcher, 10/10 at 8; windows 4.6–7.1 ms at 8 | cost experiment |
 | Demo (ticketd 500 ms refresh) | off: ready 0 ms, window ≈ 502 ms, keys identical; strict: ready ≈ 502 ms, window 0, keys distinct | `forksafety.sh 4` |
-| E3 | 10 runs per column, every cell unanimous | `e3_coverage_table.md` |
+| Coverage experiment | 10 runs per column, every cell unanimous | `e3_coverage_table.md` |
 | Tests | 107, all unprivileged | `cargo test --workspace` |
-| E4 sweep | 360 restores: 4 watcher counts × 3 modes × 3 RAM sizes × 10 runs | `e4-barrier.sh` |
+| Cost sweep | 360 restores: 4 watcher counts × 3 modes × 3 RAM sizes × 10 runs | `e4-barrier.sh` |
 
 ---
 
@@ -72,7 +73,7 @@ Everything here was checked against the repository, `docs/STATUS.md`, the CSVs i
 **Say:**
 - Research question, read it.
 - Three things shipping mitigations do not do: reach non-participating consumers; retract a secret derived before the snapshot; order the refresh before the traffic.
-- This project closes the third with a barrier in the VMM, and measures the first two.
+- This project closes the third with a barrier in the VMM, and measures the first two (the coverage experiment).
 
 **Have ready:** OpenSSL's fork check is `getpid()`-based (verified in the OpenSSL 3.6 source); a VM clone keeps every PID inside the guest.
 
@@ -80,7 +81,7 @@ Everything here was checked against the repository, `docs/STATUS.md`, the CSVs i
 
 **Say:**
 - Garfinkel and Rosenblum named the problem in 2005; Ristenpart and Yilek showed real TLS and DSA key compromise from VM reset in 2010; Everspaugh et al. measured the Linux RNG under snapshot resume in 2014 and proposed the Whirlwind RNG.
-- The right-hand column is context, not a claim: Catalyzer, REAP and FaaSnap make restore faster. The faster restore gets, the larger any fixed fork-safety cost becomes relative to it — which is why E4 expresses the barrier's cost as a multiple of restore time.
+- The right-hand column is context, not a claim: Catalyzer, REAP and FaaSnap make restore faster. The faster restore gets, the larger any fixed fork-safety cost becomes relative to it — which is why the cost experiment expresses the barrier's cost as a multiple of restore time.
 
 **Wording:** REAP and FaaSnap are **not** claimed and **not** built; lazy restore and prefetch are future work.
 
@@ -161,26 +162,26 @@ Everything here was checked against the repository, `docs/STATUS.md`, the CSVs i
 
 **Live demo option:** `./scripts/forksafety.sh 4` (about a minute; prints acts a–f with `[ok]` and `PASS`). Rehearse it once on the presentation machine. Fallback: show this slide.
 
-### 16 — E3 table (≈50 s)
+### 16 — Coverage: which consumers do today's mitigations reach? (≈50 s)
 
 **Say:** two clones per snapshot, fresh snapshot each run, 10 runs per column, every cell unanimous. Kernel reseed fixes the kernel-backed rows; the shim fixes the PRNG row; OpenSSL and the derived secret stay identical under everything; vDSO is not applicable on 5.10 (checked: its vDSO exports no getrandom).
 
-### 17 — What E3 tells us (≈60 s)
+### 17 — What the coverage experiment tells us (≈60 s)
 
 **Say:**
-- The kernel heals itself, eventually: deterministic between reseeds; it reseeds from per-clone entropy once its seed is older than max(1 s, uptime/2), or 60 s after two minutes up. So E3 forces a reseed just before each snapshot and reads at once — all 80 kernel reads were inside that window, so the agent's column really is the agent's doing. The agent cuts the window to one poll; an agent that skips `RNDRESEEDCRNG` leaves clones identical.
+- The kernel heals itself, eventually: deterministic between reseeds; it reseeds from per-clone entropy once its seed is older than max(1 s, uptime/2), or 60 s after two minutes up. So the coverage experiment forces a reseed just before each snapshot and reads at once — all 80 kernel reads were inside that window, so the agent's column really is the agent's doing. The agent cuts the window to one poll; an agent that skips `RNDRESEEDCRNG` leaves clones identical.
 - OpenSSL: its DRBG reseeds after a fork only when `getpid()` changes, and a VM clone keeps its PIDs. It would have to become a watcher.
-- `arc4random` tracks `getrandom()`: not an independent result. Every row matched the prediction written in the SRS before the experiment.
+- `arc4random` tracks `getrandom()`: not an independent result. Every row matched the prediction written down before the experiment.
 
 **If asked "so is the kernel problem solved?":** on this kernel the kernel-level collision is bounded in time (seconds, up to a minute); userspace state and derived secrets are not bounded at all. The agent makes the kernel part immediate.
 
-### 18 — E4 figure (≈60 s)
+### 18 — Cost: what does the barrier add? (≈60 s)
 
 **Say:** 360 restores. The model: the barrier waits for the last of k watchers' 10 ms polls; the median of that is 10·0.5^(1/k) ms — the dashed line. Strict follows it; timeout flattens at 5 ms; off is zero by definition.
 
 **Wording:** "matches the model within the sampling spread of 10 runs" — don't say "fits exactly".
 
-### 19 — E4 in numbers (≈50 s)
+### 19 — The barrier's cost in numbers (≈50 s)
 
 **Say:** read the table. Restore is 2–3 ms at every RAM size because RAM is mapped, not copied. Strict costs about 1–5× restore; the barrier itself releases a median 9 µs after the last acknowledgement, so the cost is the poll interval, not the gate. Timeout 5 ms fires most of the time from two watchers up.
 
@@ -190,31 +191,19 @@ Everything here was checked against the repository, `docs/STATUS.md`, the CSVs i
 
 **Say:** with zero refresh time the off-mode window is milliseconds; with a realistic refresh it's the refresh (≈ 500 ms in the demo). Strict makes it zero; timeout bounds the wait, not the exposure.
 
-### 21 — Findings along the way (≈60 s)
-
-**Say:** four bugs, each found by evidence rather than guessing.
-1. The first Linux boot hung: tinyvmm didn't set the fast-strings bit firmware sets; Linux then believed contradictory CPU features and `memmove` underflowed. Found with a hardware write watchpoint on a page-table entry.
-2. The agent died with `ENODATA` when a clone was restored before its CRNG was ready; now it defers.
-3. `KVM_SET_PIT2` restarts a one-shot timer's full count, and KVM exposes no remaining time; clones now take one immediate tick.
-4. Snapshots recorded the guest clock up to 20 ms in the future, because a thread join slept between stopping the guest and reading its clock.
-
-Then: E4 disagreed with its model three times; each time the cause was found before the experiment changed (same poll phase every run, snapshots tied to guest output, then bugs 3 and 4). The final data matches the model.
-
-**If asked "why not just use the first E4 numbers?":** because they measured my harness and two VMM bugs, not the barrier. The disagreement with a simple model is what exposed them.
-
-### 22 — Limitations (≈40 s)
+### 21 — Limitations (≈40 s)
 
 **Say:** read them; don't apologise. The important ones: one guest kernel (so no vDSO row); polling dominates cost; watchers must cooperate and acknowledge honestly; no mechanism can retract a derived secret; OpenSSL isn't covered.
 
-### 23 — Conclusion (≈40 s)
+### 22 — Conclusion (≈40 s)
 
 **Say:** answer the research question in one breath each. Where: at the VMM, because it both creates the clone and declares it ready. Cost: milliseconds, about the last watcher's poll. Coverage: kernel reseeds reach kernel-backed consumers only; userspace state needs watchers; derived secrets need erasure before the snapshot.
 
-### 24 — Future work (≈30 s)
+### 23 — Future work (≈30 s)
 
 **Say:** make it cheaper (interrupt-driven notification; lazy restore, where the barrier's fixed cost would dominate; safety-aware prefetch of the watchers' pages); widen coverage (OpenSSL as a watcher; erasing marked secrets; newer guest kernels with vDSO getrandom and VMClock; SMP). Everything is reproducible: `cargo test`, `forksafety.sh`, `bench/run-all.sh`, `docs/DESIGN.md`.
 
-### 25 — Thank you
+### 24 — Thank you
 
 Stop. Take questions. One-line restatement if there's a pause: "AWS proposed this wait for the kernel in 2021 and it wasn't merged; this project builds it in the VMM, where the component that creates the clone can actually enforce it, and measures what it costs — milliseconds."
 
@@ -224,18 +213,20 @@ Stop. Take questions. One-line restatement if there's a pause: "AWS proposed thi
 
 | Question | Answer |
 |---|---|
-| Doesn't the kernel already fix this? | Partly. VMGenID (5.18+) reseeds the kernel CRNG; vDSO getrandom (6.11) and VMClock reach some userspace paths. None makes the platform wait before routing traffic; Firecracker's own docs describe the race window. And PRNGs in process memory, OpenSSL's DRBG and derived secrets are outside what a kernel reseed reaches (E3). |
+| Doesn't the kernel already fix this? | Partly. VMGenID (5.18+) reseeds the kernel CRNG; vDSO getrandom (6.11) and VMClock reach some userspace paths. None makes the platform wait before routing traffic; Firecracker's own docs describe the race window. And PRNGs in process memory, OpenSSL's DRBG and derived secrets are outside what a kernel reseed reaches (the coverage experiment). |
 | Why not do this in Firecracker? | It was the fallback plan. Owning the VMM makes the ordering enforceable and measurable on the host clock, and kept every device under my control. The mechanism is small and could be ported. |
 | Isn't strict mode a denial-of-service risk? | A dead watcher stalls strict mode. It's reported every second and bounded by the VMM's timeout; timeout mode exists for exactly this trade-off. A real deployment would pick per-workload. |
 | Can a malicious guest fake acknowledgements? | Yes. The barrier assumes cooperative watchers; a lying watcher defeats it (the ticketd mutation shows this). The threat model is accidental reuse, not a hostile guest. |
 | Why is the residual window a lower bound? | It ends at the last acknowledgement; the real exposure ends when the last stale derived value is overwritten inside the application, which can't be observed from the VMM. |
-| Why only 10 runs? | It's the SRS minimum (FR-8.3). Individual medians are noisy; the agreement with the model across 12 configurations per mode is the robust result. |
+| Why only 10 runs? | It's the minimum the project's requirements set. Individual medians are noisy; the agreement with the model across 12 configurations per mode is the robust result. |
 | Why does restore not depend on RAM size? | RAM is mapped copy-on-write from the file, not copied; pages are faulted in as the clone touches them. That fault cost is not in the restore time (a stated limitation). |
 | Is your agent new? | No. Its reseed is Firecracker's documented recipe. What's new is that it's a barrier watcher: it acknowledges only after the reseed succeeds. |
 | What about `MADV_WIPEONSUSPEND`? | Brooker et al.'s proposal for erasing marked memory before a snapshot. Not merged, not built here; it's the only way to deal with derived secrets, and it's future work. |
 | Why a port and not MMIO for acknowledgements? | A single 32-bit `OUT` is atomic across processes, registration returns an id in one `IN`, and a port exit is cheap. A boot trace showed nothing else touches 0x0f40. |
-| How do you know the barrier's timestamps are right? | They're taken by the VMM on the host's monotonic clock; no guest timestamp is used. A unit test also guards the snapshot-clock bug (bug 4). |
-| How is the E3 kernel row valid if the kernel heals itself? | E3 forces a kernel reseed right before each snapshot and reads immediately; every one of the 80 kernel reads fell inside the self-heal window. |
+| How do you know the barrier's timestamps are right? | They're taken by the VMM on the host's monotonic clock; no guest timestamp is used. A unit test also guards the snapshot-clock bug (see "What went wrong"). |
+| How is the coverage experiment's kernel row valid if the kernel heals itself? | It forces a kernel reseed right before each snapshot and reads immediately; every one of the 80 kernel reads fell inside the self-heal window. |
+| What went wrong along the way? / How did you debug? | Four VMM bugs, each found by evidence, not guessing. (1) The first Linux boot hung: tinyvmm didn't set the fast-strings bit that firmware sets, so Linux believed contradictory CPU features and `memmove` underflowed; found with a hardware write watchpoint on a page-table entry. (2) The agent died with `ENODATA` when a clone was restored before its CRNG was ready; now it defers. (3) `KVM_SET_PIT2` restarts a one-shot timer's full count and KVM exposes no remaining time; clones now take one immediate tick. (4) Snapshots recorded the guest clock up to 20 ms in the future, because a thread join slept between stopping the guest and reading its clock. |
+| Did the cost measurements work first time? | No. They disagreed with the model three times: every snapshot was taken at the same poll phase; snapshots were triggered by the guest's own console output; then bugs (3) and (4). Each time the cause was found before the experiment was changed. The final data matches the model. |
 
 ---
 
@@ -248,7 +239,7 @@ Stop. Take questions. One-line restatement if there's a pause: "AWS proposed thi
 - **The barrier withholds the signal, not traffic** — the control plane must wait for it (SysGenId's model).
 - **Kernel-level collisions are time-bounded** on this kernel (self-heal); the proposal implied they were permanent.
 - **The demo** uses `ticketd`, an asynchronous consumer, because a per-call shim is safe without any barrier.
-- **SRS** is now v1.4 with these corrections.
+- **The requirements document** (`docs/SRS.md`) is now v1.4 with these corrections.
 
 ---
 

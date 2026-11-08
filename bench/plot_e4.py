@@ -123,15 +123,15 @@ def figure(data, metric, ylabel, title, filename, scale=1e-3, modes=tuple(MODES)
 def main():
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else RESULTS / "e4_barrier_summary.csv"
     data = load(path)
-    common = "Median of the runs per point; bars span the interquartile range. Source: " + path.name
+    common = "Median of the runs per point; bars span the interquartile range"
     figure(data, "resume_to_ready_us", "resume to ready signal (ms)",
-           "E4: delay the readiness barrier adds to the ready signal", "e4_ready_delay.png",
+           "Delay the readiness barrier adds to the ready signal", "e4_ready_delay.png",
            note=common + ". Off releases at resume by definition (0 ms). Watchers poll every 10 ms; refresh takes 0 ms.",
            model_poll_ms=10)
     figure(data, "unsafe_window_us", "residual unsafe window (ms)",
-           "E4: time a clone is ready but not yet unique (lower bound)", "e4_unsafe_window.png",
+           "Time a clone is ready but not yet unique (lower bound)", "e4_unsafe_window.png",
            note=common + ". Strict is 0 by construction.")
-    figure(data, "ready_over_restore", "resume-to-ready ÷ restore time", "E4: barrier delay as a multiple of restore time",
+    figure(data, "ready_over_restore", "resume-to-ready ÷ restore time", "Barrier delay as a multiple of restore time",
            "e4_vs_restore.png", scale=1.0, modes=("strict", "timeout:5"),
            note=common + ". Restore = metadata read + KVM state install; RAM is mapped copy-on-write, not copied.")
 

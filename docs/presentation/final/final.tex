@@ -4,7 +4,8 @@
 %   latexmk -pdf final.tex          # or: pdflatex final.tex (twice)
 %
 % Every number on these slides comes from docs/STATUS.md and the CSVs in
-% bench/results/ (E3, E4); the E4 figures are included from bench/results.
+% bench/results/ (coverage and cost experiments); the cost figures are
+% included from bench/results. No milestone or experiment IDs appear on slides.
 % Facts about other systems were checked against primary sources on 8 Nov 2026
 % (see docs/DESIGN.md §22 and prep-notes.md).
 
@@ -411,7 +412,7 @@
   \end{cardbox}
   \vspace{2mm}
   \begin{cardbox}[safe]
-    \slabel{safe}{Measured (M3)}\\[1.5mm]
+    \slabel{safe}{Measured}\\[1.5mm]
     \footnotesize Restore 2--7\,ms; a 256\,MiB guest is a $\sim$35\,MB file;
     8 clones used 165\,MiB RSS but 22.7\,MiB PSS in total.
   \end{cardbox}
@@ -492,21 +493,21 @@
 \begin{frame}{How it was built and verified}
   \kicker{Method}
   \begin{columns}[T]
-  \column{0.5\textwidth}
+  \column{0.52\textwidth}
   \scriptsize
-  \begin{tabular}{@{}l>{\raggedright\arraybackslash}p{52mm}@{}}
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{24mm}>{\raggedright\arraybackslash}p{44mm}@{}}
     \toprule
-    {\color{footer}\bfseries ID} & {\color{footer}\bfseries ACCEPTANCE CRITERION (all met)}\\
+    {\color{footer}\bfseries STAGE} & {\color{footer}\bfseries DONE WHEN (all met)}\\
     \midrule
-    M0 & hand-assembled guest code; port write observed\\
-    M6L & forked processes identical; shim makes them distinct\\
-    M1 & Linux boots to a shell over the serial port\\
-    M3 & mid-session restore intact; N concurrent clones\\
-    M6 & N clones identical before mitigation, distinct after\\
-    \textbf{\color{safe}M7} & \textbf{\color{safe}ready withheld until all acknowledge; cost measured}\\
+    KVM skeleton & hand-written guest code runs; port write seen\\
+    Fork demo, no VM & forked processes identical; shim makes them distinct\\
+    Linux boot & Linux boots to a shell over the serial port\\
+    Snapshot \& clone & mid-session restore intact; N clones at once\\
+    Fork safety in VMs & clones identical before mitigation, distinct after\\
+    \textbf{\color{safe}Readiness barrier} & \textbf{\color{safe}ready withheld until all acknowledge; cost measured}\\
     \bottomrule
   \end{tabular}
-  \column{0.46\textwidth}
+  \column{0.44\textwidth}
   \small
   \begin{itemize}\setlength{\itemsep}{1.3mm}
     \item \textbf{107 tests}, all unprivileged; acceptance tests drive the real binary
@@ -578,7 +579,7 @@
 \end{frame}
 
 % ===================================================== 16. RESULTS: E3 ========
-\begin{frame}{E3: which consumers do today's mitigations reach?}
+\begin{frame}{Coverage: which consumers do today's mitigations reach?}
   \kicker{Results and findings}
   \lead{Two clones per snapshot, 10 runs per column, a fresh snapshot each run. Every cell
   was unanimous across its 10 runs.}
@@ -597,11 +598,11 @@
     \bottomrule
   \end{tabular}
   \end{center}
-  \deckfoot{vDSO getrandom needs Linux $\geq$ 6.11; the guest runs 5.10.245, whose vDSO exports no getrandom (checked). Table generated from bench/results/e3\_coverage\_raw.csv.}
+  \deckfoot{vDSO getrandom needs Linux $\geq$ 6.11; the guest runs 5.10.245, whose vDSO exports no getrandom (checked). Table generated from the raw measurements, not typed by hand.}
 \end{frame}
 
 % ============================================== 17. RESULTS: E3 MEANING =======
-\begin{frame}{What E3 tells us}
+\begin{frame}{What the coverage experiment tells us}
   \kicker{Results and findings}
   \begin{columns}[T]
   \column{0.48\textwidth}
@@ -625,13 +626,13 @@
   \end{cardbox}
   \vspace{2mm}
   \begin{rulebox}{safe}
-    \footnotesize Every row matched the SRS's prediction.
+    \footnotesize Every row matched the prediction written down before the experiment.
   \end{rulebox}
   \end{columns}
 \end{frame}
 
 % ===================================================== 18. RESULTS: E4 ========
-\begin{frame}{E4: what does the barrier cost?}
+\begin{frame}{Cost: what does the barrier add?}
   \kicker{Results and findings}
   \vspace{-2mm}
   \begin{center}
@@ -645,7 +646,7 @@
 \end{frame}
 
 % =============================================== 19. RESULTS: E4 TABLE =======
-\begin{frame}{E4 in numbers}
+\begin{frame}{The barrier's cost in numbers}
   \kicker{Results and findings}
   \footnotesize
   \begin{center}
@@ -697,31 +698,6 @@
   bounds the wait, not the exposure.\par}
 \end{frame}
 
-% ===================================================== 21. FINDINGS ===========
-\begin{frame}{Findings along the way: four bugs, three discarded sweeps}
-  \kicker{Results and findings}
-  \footnotesize
-  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{42mm}>{\raggedright\arraybackslash}p{92mm}@{}}
-    \toprule
-    {\color{footer}\bfseries BUG} & {\color{footer}\bfseries CAUSE AND HOW IT WAS FOUND}\\
-    \midrule
-    Linux boot hung (M1) & Fast-strings MSR unset; contradictory CPU features made
-      \texttt{memmove} underflow. Found with a hardware write watchpoint.\\
-    Agent died on \texttt{ENODATA} (M6) & A clone restored before its CRNG was ready; now the
-      reseed is deferred, not fatal.\\
-    Stale timer after restore (E4) & \texttt{KVM\_SET\_PIT2} restarts the full count and KVM
-      exposes no remaining time; clones now take one immediate timer tick.\\
-    Snapshot clock up to 20\,ms ahead (E4) & A join slept up to 20\,ms between stopping the
-      guest and reading its TSC; clones' clocks jumped.\\
-    \bottomrule
-  \end{tabular}
-  \vspace{3mm}
-  \begin{rulebox}{safe}
-    \footnotesize E4 disagreed with its model three times; each time the cause was found
-    before the experiment changed. The final data matches the model.
-  \end{rulebox}
-\end{frame}
-
 % =================================================== 22. LIMITATIONS =========
 \begin{frame}{Limitations}
   \kicker{Conclusion}
@@ -740,7 +716,7 @@
     \item No mechanism retracts a secret derived before the snapshot
     \item OpenSSL is not covered by the mitigations built here
     \item Restore time excludes page faults (RAM is mapped lazily)
-    \item 10 runs per E4 point: medians carry sampling noise; the agreement with the model
+    \item 10 runs per cost measurement: medians carry sampling noise; the agreement with the model
       is the robust result
   \end{itemize}
   \end{columns}
