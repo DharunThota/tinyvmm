@@ -160,7 +160,7 @@ Everything here was checked against the repository, `docs/STATUS.md`, the CSVs i
 
 **Say:** ticketd refreshes its key 500 ms after a generation change. The script plays the control plane: it waits for each clone's ready line and sends one request at once. Barrier off: ready at 0 ms, every clone serves the snapshot's key, window ≈ 502 ms. Strict: ready ≈ 502 ms after resume, every key distinct, window 0. Then: timeout mode releases at its deadline and names the late watcher; and a watcher that acknowledges *before* refreshing lets the barrier release in about 4 ms with stale state — the barrier is only as sound as its watchers' acknowledgements.
 
-**Live demo option:** `./scripts/forksafety.sh 4` (about a minute; prints acts a–f with `[ok]` and `PASS`). Rehearse it once on the presentation machine. Fallback: show this slide.
+**Live demo:** `./scripts/forksafety.sh 4` (about 2 seconds; prints acts a–f with `[ok]` and `PASS`), then the `grep` commands that show the actual identical and distinct values. Full steps, an optional two-terminal version, and fallbacks: `demo-runbook.md`. Fallback: show this slide.
 
 ### 16 — Coverage: which consumers do today's mitigations reach? (≈50 s)
 

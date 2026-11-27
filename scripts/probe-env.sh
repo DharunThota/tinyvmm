@@ -177,5 +177,5 @@ if (( fail_count > 0 )); then
     exit 1
 fi
 
-printf '\033[32mEnvironment is ready for M0.\033[0m\n'
+printf '\033[32mEnvironment is ready.\033[0m\n'
 exit 0

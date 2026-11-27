@@ -51,7 +51,7 @@ CONTROLS=2
 source "$root/scripts/lib/guest.sh"
 prepare_guest
 
-echo "fork-safety demo, VM clones from one snapshot (M6: generation device, agent, shim; M7: readiness barrier)"
+echo "fork-safety demo: VM clones from one snapshot (generation device, agent, shim, readiness barrier)"
 echo
 echo "1. boot; start the agent, both vmdemo copies and ticketd; snapshot"
 start base --kernel "$root/guest/cache/vmlinux" --initrd "$root/guest/build/initramfs.cpio" --snapshot "$base"

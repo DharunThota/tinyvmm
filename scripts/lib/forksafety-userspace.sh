@@ -48,7 +48,7 @@ check() {   # check <label> <output> <field> <expected-distinct-count>
     printf '  [%s] %-30s %-9s %2d distinct of %d (expected %d)\n' "$mark" "$1" "$3" "$got" "$n" "$4"
 }
 
-echo "fork-safety demo, $n clones (M6L: userspace, no VMM)"
+echo "fork-safety demo, $n clones (userspace fork, no VM)"
 echo
 echo "1. no shim - the vulnerability"
 for f in bytes uuid nonce; do check "no shim" "$no_shim" "$f" 1; done
