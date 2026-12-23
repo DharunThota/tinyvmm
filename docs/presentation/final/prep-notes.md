@@ -1,6 +1,6 @@
 # Final presentation — prep notes
 
-For: the final report / presentation deck `docs/presentation/final/final.pdf` (24 slides; the report and the talk are the same deck).
+For: the final report / presentation deck `docs/presentation/final/2026EET2401_Final_Report.pdf` (24 slides; the report and the talk are the same deck).
 Everything here was checked against the repository, `docs/STATUS.md`, the CSVs in `bench/results/`, and primary sources (see the last section) on 8 Nov 2026.
 
 ---

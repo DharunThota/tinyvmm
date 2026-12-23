@@ -50,3 +50,6 @@ docs/presentation/final/*.snm
 docs/presentation/final/*.toc
 docs/presentation/final/*.fls
 docs/presentation/final/*.fdb_latexmk
+
+# A local rebuild of the deck (the committed copy is 2026EET2401_Final_Report.pdf)
+docs/presentation/final/final.pdf

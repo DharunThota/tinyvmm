@@ -1,0 +1,39 @@
+# CI: the checks that need neither KVM nor the downloaded guest kernel.
+#
+# Runs: build, clippy (-D warnings), every unit test (device models, snapshot
+# format, barrier state machine, boot layout, ...) and the host-only
+# fork-safety tests. The VM integration tests (crates/vmm-core/tests/) need
+# /dev/kvm and the pinned guest from scripts/fetch-guest.sh, so they run
+# locally: `cargo test --workspace`.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (pinned to the version the project was built with)
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --component clippy
+          rustup default 1.98.0
+
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Unit tests (no KVM needed)
+        run: cargo test --workspace --lib --locked
+
+      - name: Host fork-safety tests (builds guest/ demo and shim with gcc)
+        run: cargo test -p genid --test m6l_fork_safety --locked

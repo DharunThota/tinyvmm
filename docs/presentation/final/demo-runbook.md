@@ -9,7 +9,7 @@ For the presenter. Every command here was run on 27 Nov 2026 on the presentation
 ## 1. The day before
 
 ```bash
-cd ~/Personal/college/IITD/Projects/tinyvmm
+cd tinyvmm                         # wherever you cloned it
 git status                         # clean, on main
 ./scripts/probe-env.sh             # expect: passed 11, failed 0, "Environment is ready."
 cargo build --release
@@ -30,7 +30,7 @@ The probe also prints `[INFO] guest/vmlinux not present`. Ignore it: the kernel 
 
 ```bash
 bash
-cd ~/Personal/college/IITD/Projects/tinyvmm
+cd tinyvmm                         # wherever you cloned it
 ./scripts/forksafety.sh 4 > /dev/null && echo READY    # also warms the page cache
 clear
 ```
@@ -211,7 +211,7 @@ The fallback for every demo is slide 15, which shows the same result.
 | `./bench/run-all.sh` | regenerate every CSV and plot (~15 min; overwrites `bench/results`) |
 | `bench/results/e3_coverage_table.md` | the coverage table, generated from its CSV |
 | `bench/results/e4_*.png`, `e4_barrier_summary.csv` | the cost figures and their data |
-| `docs/presentation/final/final.pdf` | the deck; rebuild with `latexmk -pdf final.tex` in that folder |
+| `docs/presentation/final/2026EET2401_Final_Report.pdf` | the deck; `latexmk -pdf final.tex` in that folder rebuilds it as `final.pdf` |
 | `docs/presentation/final/prep-notes.md` | talking points and question bank |
 | `docs/DESIGN.md` | how everything works |
 | `docs/STATUS.md` | what was built, measured and found, milestone by milestone |
